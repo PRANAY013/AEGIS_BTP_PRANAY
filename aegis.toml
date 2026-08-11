@@ -1,0 +1,39 @@
+# AEGIS configuration. Every value has a default (see aegis/config.py); this file
+# just makes the important knobs explicit. Sections are flattened on load.
+
+[storage]
+db_path = "aegis.sqlite"
+artifacts_dir = "artifacts"
+
+[embeddings]
+embedder = "hashing"     # "hashing" (offline default, no deps) | "st" (sentence-transformers, extra: embed)
+embedding_dim = 256
+ann = "brute"            # "brute" (default) | "hnsw" (extra: fast)
+
+[cache]
+cache_store = "memory"   # "memory" (default) | "redis" (extra: cache)
+default_cache_mode = "exact"   # per-route default: "off" | "exact" | "semantic"
+similarity_threshold = 0.83     # tuned on a DEV split only (DESIGN.md §11.3)
+cache_ttl_s = 3600.0
+cache_max_entries = 10000
+
+[provider]
+provider = "mock"        # "mock" (offline, free, deterministic) | "openai" | "anthropic"
+small_model = "mock-small"
+large_model = "mock-large"
+
+[router]
+router = "heuristic"     # "heuristic" (default) | "judge_gated"
+router_escalate_on_uncertainty = true
+
+[policy]
+policy_path = "artifacts/policies.json"
+policy_enforce = false   # SHADOW by default (DESIGN.md §7 M2, §9.3)
+
+[judge]
+judge_dim = 256
+judge_epochs = 200
+judge_lr = 0.5
+
+[repro]
+seed = 42

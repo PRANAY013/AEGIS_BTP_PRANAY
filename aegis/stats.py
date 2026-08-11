@@ -1,0 +1,128 @@
+"""Statistical primitives for honest, reproducible KPIs (DESIGN.md §11.4).
+
+Pure numpy, no scipy/statsmodels: every headline number in AEGIS ships with a
+95% bootstrap CI, before->after deltas use a *paired* bootstrap on per-request
+values (not an unpaired t-test), agreement uses Cohen's kappa, and the ~8
+KPIs x ablations get a Holm-Bonferroni multiple-comparison correction. All
+functions are deterministic given `seed` so a benchmark run reproduces exactly.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+
+def bootstrap_ci(
+    data: list[float], iters: int = 10000, ci: float = 0.95, seed: int = 0
+) -> dict:
+    """Mean of `data` with a percentile bootstrap CI.
+
+    Non-finite values (NaN/inf) are dropped before resampling so a single bad
+    value can't silently poison the estimate. Constant (or single-item) data
+    collapses to lo == hi == mean, which is the honest answer: there is no
+    sampling variability to estimate. If nothing finite remains, every field is
+    NaN with n == 0 (the statistic is undefined, not zero).
+    """
+    arr = np.asarray(list(data), dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n = int(arr.size)
+    if n == 0:
+        nan = float("nan")
+        return {"mean": nan, "lo": nan, "hi": nan, "n": 0}
+    mean = float(arr.mean())
+    if n == 1 or bool(np.all(arr == arr[0])):
+        return {"mean": mean, "lo": mean, "hi": mean, "n": n}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(iters, n))
+    means = arr[idx].mean(axis=1)
+    alpha = (1.0 - ci) / 2.0
+    return {
+        "mean": mean,
+        "lo": float(np.quantile(means, alpha)),
+        "hi": float(np.quantile(means, 1.0 - alpha)),
+        "n": n,
+    }
+
+
+def paired_bootstrap(
+    a: list[float], b: list[float], iters: int = 10000, ci: float = 0.95, seed: int = 0
+) -> dict:
+    """Paired bootstrap on the elementwise delta (a - b).
+
+    Used for before->after comparisons where a[i] and b[i] are the SAME request
+    under two regimes (baseline vs AEGIS); pairing removes per-request variance.
+    `p_two_sided` is the bootstrap p-value: twice the smaller tail mass of the
+    resampled mean-delta distribution relative to 0.
+    """
+    aa = np.asarray(list(a), dtype=float)
+    bb = np.asarray(list(b), dtype=float)
+    n = int(min(aa.size, bb.size))
+    d = aa[:n] - bb[:n]
+    d = d[np.isfinite(d)]  # drop pairs with a non-finite delta before resampling
+    n = int(d.size)
+    if n == 0:
+        nan = float("nan")
+        return {"mean_delta": nan, "lo": nan, "hi": nan, "p_two_sided": nan}
+    mean_delta = float(d.mean())
+    if n == 1 or bool(np.all(d == d[0])):
+        # No variability: a constant non-zero shift is maximally significant.
+        p = 0.0 if d[0] != 0.0 else 1.0
+        return {"mean_delta": mean_delta, "lo": mean_delta, "hi": mean_delta, "p_two_sided": p}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(iters, n))
+    boot = d[idx].mean(axis=1)
+    alpha = (1.0 - ci) / 2.0
+    p_left = float(np.mean(boot <= 0.0))
+    p_right = float(np.mean(boot >= 0.0))
+    p = float(min(1.0, 2.0 * min(p_left, p_right)))
+    return {
+        "mean_delta": mean_delta,
+        "lo": float(np.quantile(boot, alpha)),
+        "hi": float(np.quantile(boot, 1.0 - alpha)),
+        "p_two_sided": p,
+    }
+
+
+def cohen_kappa(y1: list[int], y2: list[int]) -> float:
+    """Cohen's kappa: chance-corrected agreement between two label vectors.
+
+    kappa = 1.0 for identical labels when >= 2 classes are present; ~0 for
+    chance agreement. When either rater shows no variation (a single class), the
+    statistic is undefined (pe == 1 => division by zero), so we return NaN rather
+    than a misleadingly confident 1.0/0.0.
+    """
+    a = np.asarray(list(y1))
+    b = np.asarray(list(y2))
+    n = int(a.size)
+    if n == 0 or b.size != n:
+        return 0.0
+    if np.unique(a).size < 2 or np.unique(b).size < 2:
+        return float("nan")
+    po = float(np.mean(a == b))
+    labels = np.unique(np.concatenate([a, b]))
+    pe = 0.0
+    for lbl in labels:
+        pe += float(np.mean(a == lbl)) * float(np.mean(b == lbl))
+    if pe >= 1.0:
+        return 1.0 if po >= 1.0 else 0.0
+    return float((po - pe) / (1.0 - pe))
+
+
+def holm_bonferroni(pvals: list[float], alpha: float = 0.05) -> list[bool]:
+    """Holm-Bonferroni step-down correction; returns a per-hypothesis reject mask.
+
+    Controls family-wise error across the KPI x ablation grid (DESIGN.md §11.4):
+    sort p ascending, compare the k-th smallest against alpha/(m-k), and stop
+    rejecting at the first failure (all larger p-values keep their nulls).
+    """
+    p = np.asarray(list(pvals), dtype=float)
+    m = int(p.size)
+    if m == 0:
+        return []
+    order = np.argsort(p, kind="stable")
+    rejected = np.zeros(m, dtype=bool)
+    for rank, i in enumerate(order):
+        if p[i] <= alpha / (m - rank):
+            rejected[i] = True
+        else:
+            break
+    return [bool(x) for x in rejected]

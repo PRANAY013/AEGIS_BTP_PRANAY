@@ -1,0 +1,4 @@
+# Core runtime dependency (the AEGIS core is numpy-only).
+# For the HTTP gateway / tests / optional accelerators use the pyproject extras
+# (see requirements-dev.txt) or: pip install -e ".[dev,fast,embed,cache,graph]"
+numpy>=1.24

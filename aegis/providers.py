@@ -1,0 +1,220 @@
+"""LLM provider interface + a deterministic MockProvider.
+
+The MockProvider makes the ENTIRE platform runnable offline, for free, and
+reproducibly (no API keys, no network, zero cost). It encodes a hidden, stable
+notion of per-prompt "difficulty" and "answer" so that:
+  * exact/semantic cache hits are verifiable (same prompt -> same answer),
+  * down-routing to the small model has a MEASURABLE quality cost on hard
+    prompts (the small model degrades on hard prompts; the large model does not),
+enabling honest Plane-B quality evaluation (DESIGN.md §7 M4).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Optional, Protocol
+
+# price per 1k tokens (input, output) — plausible 10x small/large split
+PRICING: dict[str, tuple[float, float]] = {
+    "mock-large": (0.005, 0.015),
+    "mock-small": (0.0005, 0.0015),
+}
+# simulated per-call base latency (ms) by model
+LATENCY_MS: dict[str, float] = {
+    "mock-large": 800.0,
+    "mock-small": 250.0,
+}
+DEFAULT_PRICE = (0.005, 0.015)
+DEFAULT_LATENCY = 800.0
+
+
+@dataclass
+class ChatRequest:
+    model: str
+    messages: list[dict]
+    tools: list[dict] = field(default_factory=list)
+    temperature: float = 0.0
+    top_p: float = 1.0
+    max_tokens: int = 512
+    stop: Optional[list[str]] = None
+    response_format: Optional[str] = None
+    seed: Optional[int] = None
+
+
+@dataclass
+class ChatResponse:
+    text: str
+    model: str
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost: float = 0.0
+    latency_ms: float = 0.0
+    finish_reason: str = "stop"
+
+
+class LLMProvider(Protocol):
+    def complete(self, request: ChatRequest) -> ChatResponse: ...
+
+
+def _prompt_text(request: ChatRequest) -> str:
+    return "\n".join(
+        f"{m.get('role','')}: {m.get('content','')}" for m in (request.messages or [])
+    )
+
+
+def _sha(s: str) -> str:
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def normalize_prompt(text: str) -> str:
+    """Formatting-invariant view of a prompt: lowercase, collapse whitespace,
+    strip trailing punctuation. Two prompts differing ONLY in formatting map to
+    the same answer -- so a semantic cache hit on a formatting variant is SAFE
+    (same true answer). Deeper paraphrase-equivalence is intentionally NOT
+    modelled (that needs a real model), so paraphrases still differ."""
+    t = (text or "").strip().lower()
+    t = re.sub(r"\s+", " ", t)
+    return t.rstrip(" ?!.")
+
+
+def canonical_answer(prompt: str) -> str:
+    """The single 'correct' answer for a prompt (model-independent ground truth).
+
+    Keyed on the formatting-normalized prompt, so formatting variants share an
+    answer while genuinely different questions do not."""
+    return f"ANS::{_sha(normalize_prompt(prompt))[:12]}"
+
+
+def prompt_difficulty(prompt: str) -> int:
+    """Stable difficulty 0..9 derived from the normalized prompt (>=7 == 'hard')."""
+    return int(_sha("diff::" + normalize_prompt(prompt))[:6], 16) % 10
+
+
+def _est_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+class MockProvider:
+    """Deterministic, offline provider. No randomness -> reproducible benchmarks."""
+
+    HARD_THRESHOLD = 7
+
+    def complete(self, request: ChatRequest) -> ChatResponse:
+        prompt = _prompt_text(request)
+        answer = canonical_answer(prompt)
+        difficulty = prompt_difficulty(prompt)
+        model = request.model
+
+        # Small model degrades on hard prompts -> measurable quality delta.
+        if model == "mock-small" and difficulty >= self.HARD_THRESHOLD:
+            answer = answer + "::DEGRADED"
+
+        tokens_in = _est_tokens(prompt)
+        tokens_out = _est_tokens(answer)
+        in_price, out_price = PRICING.get(model, DEFAULT_PRICE)
+        cost = (tokens_in / 1000.0) * in_price + (tokens_out / 1000.0) * out_price
+        latency = LATENCY_MS.get(model, DEFAULT_LATENCY)
+        return ChatResponse(
+            text=answer,
+            model=model,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost=cost,
+            latency_ms=latency,
+        )
+
+
+class OpenAICompatibleProvider:
+    """Real provider speaking the OpenAI `/v1/chat/completions` shape.
+
+    Works with OpenAI, Azure OpenAI, and any OpenAI-compatible gateway. The
+    platform is designed/benchmarked against the MockProvider, so it never
+    depends on a paid endpoint at its own runtime -- this is opt-in via config.
+    A pre-built httpx client can be injected (used by tests + LocalLLMProvider).
+    """
+
+    #: whether a cache-hit-equivalent cost should be applied (overridden to 0 for local)
+    _free = False
+
+    def __init__(self, base_url: str, api_key: str = "", timeout: float = 60.0, client=None):
+        import httpx  # lazy
+
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self._client = client or httpx.Client(base_url=base_url, timeout=timeout, headers=headers)
+
+    def _price(self, model: str, tin: int, tout: int) -> float:
+        if self._free:
+            return 0.0  # local model -> negligible runtime cost (the AEGIS thesis)
+        in_price, out_price = PRICING.get(model, DEFAULT_PRICE)
+        return (tin / 1000.0) * in_price + (tout / 1000.0) * out_price
+
+    def complete(self, request: ChatRequest) -> ChatResponse:
+        t0 = time.time()
+        payload = {
+            "model": request.model,
+            "messages": request.messages,
+            "temperature": request.temperature,
+            "top_p": request.top_p,
+            "max_tokens": request.max_tokens,
+        }
+        r = self._client.post("/chat/completions", json=payload)
+        r.raise_for_status()
+        data = r.json()
+        text = data["choices"][0]["message"]["content"]
+        usage = data.get("usage", {})
+        tin = int(usage.get("prompt_tokens", _est_tokens(_prompt_text(request))))
+        tout = int(usage.get("completion_tokens", _est_tokens(text)))
+        return ChatResponse(
+            text=text, model=request.model, tokens_in=tin, tokens_out=tout,
+            cost=self._price(request.model, tin, tout),
+            latency_ms=(time.time() - t0) * 1000.0,
+        )
+
+    def close(self) -> None:
+        """Release the underlying httpx client (idempotent)."""
+        client = getattr(self, "_client", None)
+        if client is not None:
+            client.close()
+
+    def __enter__(self) -> "OpenAICompatibleProvider":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class LocalLLMProvider(OpenAICompatibleProvider):
+    """A LOCAL LLM server (Ollama / LM Studio / llama.cpp / vLLM).
+
+    All of these expose the OpenAI `/v1/chat/completions` shape, so we reuse it
+    with (a) no API key required and (b) zero runtime cost -- a local model is
+    exactly the "negligible runtime cost" path AEGIS is built around. Point it at
+    e.g. Ollama's http://localhost:11434/v1 and set config.small_model/large_model
+    to local model names (e.g. "qwen2.5:1.5b" / "llama3.1:8b").
+    """
+
+    _free = True
+
+    def __init__(self, base_url: str = "http://localhost:11434/v1", timeout: float = 120.0, client=None):
+        super().__init__(base_url=base_url, api_key="", timeout=timeout, client=client)
+
+
+def get_provider(config) -> LLMProvider:
+    """Factory. Defaults to the offline MockProvider.
+
+    provider = "mock"   -> deterministic offline (default)
+             = "local" / "ollama" -> LocalLLMProvider (local model server, free)
+             = "openai" / "anthropic" / "azure" -> OpenAICompatibleProvider (needs AEGIS_API_KEY)
+    """
+    kind = getattr(config, "provider", "mock")
+    if kind == "mock":
+        return MockProvider()
+    if kind in ("local", "ollama"):
+        base = os.environ.get("AEGIS_LOCAL_BASE_URL") or getattr(config, "local_base_url", "http://localhost:11434/v1")
+        return LocalLLMProvider(base_url=base)
+    base = os.environ.get("AEGIS_BASE_URL") or getattr(config, "provider_base_url", "")
+    key = os.environ.get("AEGIS_API_KEY", "")
+    return OpenAICompatibleProvider(base_url=base, api_key=key)

@@ -1,0 +1,11 @@
+# Dev + full-feature dependencies. Prefer: pip install -e ".[dev,fast,embed,cache,graph]"
+numpy>=1.24
+pytest>=7.0
+fastapi>=0.110      # HTTP gateway (serve)
+uvicorn>=0.29       # HTTP gateway (serve)
+httpx>=0.27         # gateway tests + real/local providers
+hnswlib>=0.8        # optional ANN accelerator (fast)
+sentence-transformers>=2.5  # optional real embeddings (embed)
+redis>=5.0          # optional cache store (cache)
+networkx>=3.0       # optional M3 learned ablation (graph)
+node2vec>=0.4       # optional M3 learned ablation (graph)

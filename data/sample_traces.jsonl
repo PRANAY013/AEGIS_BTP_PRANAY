@@ -1,0 +1,30 @@
+{"messages": [{"role": "user", "content": "How do I reset my password?"}]}
+{"messages": [{"role": "user", "content": "What is the capital of France?"}]}
+{"messages": [{"role": "user", "content": "Write a Python function to reverse a string."}, {"role": "assistant", "content": "def reverse(s): return s[::-1]"}, {"role": "user", "content": "Now make it handle unicode combining characters correctly."}]}
+{"messages": [{"role": "user", "content": "How do I cancel my subscription?"}]}
+{"messages": [{"role": "user", "content": "Explain the difference between TCP and UDP."}]}
+{"messages": [{"role": "user", "content": "What are your business hours?"}]}
+{"messages": [{"role": "user", "content": "Summarize the plot of Romeo and Juliet in two sentences."}]}
+{"messages": [{"role": "user", "content": "How do I reset my password?"}]}
+{"messages": [{"role": "user", "content": "Convert 100 US dollars to euros."}]}
+{"messages": [{"role": "user", "content": "What's a good recipe for banana bread?"}]}
+{"messages": [{"role": "user", "content": "How do I center a div in CSS?"}]}
+{"messages": [{"role": "user", "content": "What are your business hours?"}]}
+{"messages": [{"role": "user", "content": "Debug this error: TypeError: 'NoneType' object is not subscriptable"}, {"role": "assistant", "content": "That usually means a value you indexed into was None."}, {"role": "user", "content": "Here is my code: row = db.fetch(id); print(row['name'])"}]}
+{"messages": [{"role": "user", "content": "What is the boiling point of water at sea level?"}]}
+{"messages": [{"role": "user", "content": "Recommend a science fiction book similar to Dune."}]}
+{"messages": [{"role": "user", "content": "How do I cancel my subscription?"}]}
+{"messages": [{"role": "user", "content": "Translate 'good morning, how are you' into Spanish."}]}
+{"messages": [{"role": "user", "content": "What is the time complexity of binary search?"}]}
+{"messages": [{"role": "user", "content": "How do I reset my password?"}]}
+{"messages": [{"role": "user", "content": "Give me three ideas for a team offsite."}]}
+{"messages": [{"role": "user", "content": "Explain how HTTPS works in simple terms."}]}
+{"messages": [{"role": "user", "content": "What's the weather usually like in Seattle in October?"}]}
+{"messages": [{"role": "user", "content": "How do I install Python packages with pip?"}]}
+{"messages": [{"role": "user", "content": "Write a haiku about the ocean."}]}
+{"messages": [{"role": "user", "content": "What is compound interest and how is it calculated?"}]}
+{"messages": [{"role": "user", "content": "How do I merge two dictionaries in Python?"}]}
+{"messages": [{"role": "user", "content": "What are the primary colors?"}]}
+{"messages": [{"role": "user", "content": "Draft a polite email declining a meeting invite."}, {"role": "assistant", "content": "Sure, here is a draft you can adapt."}, {"role": "user", "content": "Make it shorter and less formal."}]}
+{"messages": [{"role": "user", "content": "What is the tallest mountain in the world?"}]}
+{"messages": [{"role": "user", "content": "How do I update my billing address?"}]}

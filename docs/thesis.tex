@@ -1,0 +1,170 @@
+% AEGIS — B.Tech Capstone Thesis
+% Compile: pdflatex thesis.tex  (twice for references). Standard packages only.
+\documentclass[11pt,a4paper]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\hypersetup{colorlinks=true, linkcolor=blue!50!black, urlcolor=blue!50!black, citecolor=blue!50!black}
+\pagestyle{fancy}\fancyhf{}\rhead{AEGIS}\lhead{B.Tech Capstone}\cfoot{\thepage}
+
+\title{\textbf{AEGIS: Agent Efficiency, Graph-Intelligence \& Scoring}\\[0.4em]
+\large A Local-First Infrastructure for Making LLM Agents Cheaper and More Reliable\\ with Near-Zero Model Cost at Its Own Runtime}
+\author{Pranay Pandey \\ 2K23/CS/308 \\ Department of Computer Science \& Engineering \\ Delhi Technological University}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent LLM agents are expensive and unreliable \emph{at runtime}: every step is a paid, high-latency, non-deterministic model call, and failures (loops, hallucinated tools, schema violations, silent quality regressions) are hard to detect. \textbf{AEGIS} is a local-first platform that reduces an agent's runtime cost and improves its reliability while spending essentially \emph{no} model tokens on its own machinery: all of its runtime paths use local CPU (hashing embeddings, approximate-nearest-neighbour search, graph algorithms, and small numpy classifiers). It covers the full lifecycle---\emph{observe $\rightarrow$ analyse $\rightarrow$ optimise $\rightarrow$ evaluate $\rightarrow$ report}---through six clean modules and runs fully offline via a deterministic mock provider. On an emergent-structure \emph{synthetic} workload (Zipf-popular request mix, measured duplication $0.79$), a safe-by-default exact$+$verifier-gated semantic cache and a cascade router save $93.4\%$ of request cost (95\% CI $[90.5, 96.1]$; across-seed sweep $89.6\pm0.3\%$), at a measured adversarial worst-case false-hit rate of $0.33$ and zero non-determinism ($0/300$ trajectory regressions). We are deliberately explicit about what the numbers do and do not claim: the offline results run on a deterministic mock oracle, so the cost/latency figures are \emph{modelled}, the distilled-judge agreement is a mechanism check (lexical separability), and external validity awaits real production traces. The system is validated by a \emph{zero-LLM} deterministic-replay evaluation loop and $137$ automated tests, and was hardened through five independent adversarial review passes.
+\end{abstract}
+
+\tableofcontents
+
+\chapter{Introduction}
+\section{Problem}
+An LLM agent performs a task through a trajectory of steps---planning, tool calls, and model calls. The model calls dominate cost and latency and are non-deterministic, and the agent can fail silently (infinite loops, calling non-existent tools, emitting malformed arguments, or degrading in answer quality without erroring). Existing tooling either reduces cost by invoking \emph{more} models (LLM-driven optimisers, LLM-as-judge), which re-introduces runtime cost and non-determinism, or is a single point tool (a cache, or a router, or a tracer) rather than an integrated, measurable system.
+
+\section{Thesis}
+The efficiency and reliability of an agent can be improved by a \textbf{local-first infrastructure layer} whose own runtime never calls a model: it observes the agent's traces, mines them as graphs to produce policies, serves runtime savings through a safe-by-default caching/routing gateway, and proves the gains with a free deterministic-replay evaluation loop.
+
+\section{Contributions}
+\begin{itemize}[leftmargin=1.4em]
+  \item A cohesive, local-first, zero-runtime-LLM platform (6 modules, $\sim$4{,}000 LOC, 137 tests) that runs end-to-end offline.
+  \item A \emph{safe-by-default} cache: exact-match first, semantic hits gated by a minimal-pair verifier; false-hit rate is measured on an adversarial set rather than assumed to be zero.
+  \item A \emph{zero-LLM} evaluation design that splits free/deterministic measurement (cost, latency, safety, regression) from a bounded, one-time quality pass.
+  \item A candidate research idea (RQ1): using the offline graph structure of past trajectories to generate runtime cache/route/prune policies, and an honest comparison of a learned (Node2Vec) representation against a trivial interpretable baseline.
+  \item A disciplined honesty methodology: tiered corpora, confidence intervals, multiple-comparison correction, and explicit disclosure of every mock artifact.
+\end{itemize}
+
+\chapter{Related Work}
+AEGIS composes several known techniques; we position it honestly against them.
+\begin{table}[h]\centering\small
+\begin{tabular}{lccccc}
+\toprule
+Capability & GPTCache & FrugalGPT/RouteLLM & LiteLLM/Portkey & VCR/JudgeLM & \textbf{AEGIS} \\
+\midrule
+Semantic cache            & \checkmark & -- & partial & -- & \checkmark (verifier-gated) \\
+Cascade / model routing   & -- & \checkmark & partial & -- & \checkmark (heuristic+judge-gate) \\
+Trace store + decisions   & -- & -- & -- & -- & \checkmark \\
+Deterministic replay      & -- & -- & -- & \checkmark & \checkmark (cost/latency/safety) \\
+Distilled local judge     & -- & -- & -- & \checkmark & \checkmark (vs gold) \\
+Graph-mined $\rightarrow$ policy & -- & -- & -- & -- & \textbf{\checkmark (RQ1)} \\
+Zero-runtime-LLM, local, integrated & -- & -- & -- & -- & \textbf{\checkmark} \\
+\bottomrule
+\end{tabular}
+\caption{Positioning. Every column except the last two exists somewhere; the defensible novelty is the graph$\rightarrow$policy operator inside a zero-LLM, local-first, integrated loop.}
+\end{table}
+Semantic caching (GPTCache), model cascades/routing (FrugalGPT, RouteLLM), record-replay testing (VCR-style cassettes), and distilled LLM-as-judge (JudgeLM, Prometheus) are all prior art. ``Local-first / zero-runtime-LLM'' is an engineering requirement, not a scientific claim.
+
+\chapter{Research Questions}
+\begin{description}[leftmargin=2em]
+  \item[RQ1 (core).] Can the offline graph structure of past agent trajectories predict, \emph{without any model call}, which future requests are cache/down-route safe and which tool calls are redundant---and does a learned graph representation beat a trivial interpretable baseline?
+  \item[RQ2 (efficiency).] How much end-to-end cost and latency does a safe-by-default cache$+$router save, and at what measured false-hit and mis-route cost?
+  \item[RQ3 (evaluation).] How much task-quality signal can a distilled CPU judge preserve relative to ground truth, and can it be calibrated enough to gate caching?
+\end{description}
+
+\chapter{System Design}
+\section{Architecture}
+AEGIS is six modules with narrow, typed interfaces:
+\begin{table}[h]\centering\small
+\begin{tabular}{lll}
+\toprule
+Module & Files & Responsibility \\
+\midrule
+M0 Mock Agent + Workload & \texttt{mock\_agent.py}, \texttt{workload.py} & deterministic ReAct agent; tiered workloads \\
+M1 Trace Store & \texttt{store.py}, \texttt{schema.py} & SQLite spans/edges/decisions, versioned \\
+M2 AgentGate & \texttt{gateway.py}, \texttt{cache.py}, \texttt{router.py}, \texttt{policy.py} & cache + router + shadow policies; fail-open \\
+M3 TraceGraph Miner & \texttt{miner.py} & subpath mining $\rightarrow$ policies; Node2Vec ablation \\
+M4 Eval Suite & \texttt{eval\_plane\_a/b.py}, \texttt{judge.py}, \texttt{stats.py} & free + bounded evaluation; distilled judge \\
+M5 Dashboard & \texttt{report.py}, \texttt{metrics.py} & self-contained HTML report \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent \textbf{Data flow.} Agent $\rightarrow$ gateway $\rightarrow$ provider; every request is traced into M1; M3 mines traces into policies; the gateway applies them (in shadow by default); M4 proves the delta for free; M5 renders it.
+
+\section{Design principles}
+\begin{enumerate}[leftmargin=1.6em]
+  \item \textbf{Local-first, zero-runtime-LLM.} The only model in the picture is the agent being optimised.
+  \item \textbf{Safe by default.} Exact-match before semantic; a minimal-pair verifier before any semantic hit is served; policies in shadow until enforced; the gateway fails open (an internal fault degrades to a direct provider call, never a failed request).
+  \item \textbf{Honest measurement.} No headline number from self-generated data; confidence intervals on every rate; every mock artifact disclosed.
+  \item \textbf{Simplicity via boundaries.} A numpy-only core; FastAPI/Redis/hnswlib/sentence-transformers/networkx are optional extras with graceful fallbacks.
+\end{enumerate}
+
+\chapter{Implementation}
+The core is numpy-only and offline. A deterministic \texttt{MockProvider} defines a stable per-prompt ``answer'' and ``difficulty'' so the whole pipeline runs for free and reproducibly; the small model degrades on hard prompts, giving down-routing a measurable quality cost. Local model servers (Ollama, LM Studio, llama.cpp, vLLM) are first-class via a zero-cost \texttt{LocalLLMProvider} speaking the OpenAI \texttt{/v1/chat/completions} shape; hosted OpenAI-compatible endpoints work by setting \texttt{provider} and an API key. The gateway validates HTTP input (malformed $\rightarrow$ 400, not a masked 200), authenticates the policy-admin endpoint, logs fail-open events, and exposes Prometheus metrics including a \texttt{fail\_open\_rate}. Scale: 22 modules, $\sim$4{,}000 LOC, 137 automated tests (unit, integration, end-to-end, and honesty-regression).
+
+\chapter{Evaluation Methodology}
+\section{Three-tier corpora (never pooled)}
+\begin{description}[leftmargin=1.6em]
+  \item[Tier A --- mechanism (planted).] Duplication/failures are injected; used only to show the machinery \emph{recovers a planted signal}. Never a headline.
+  \item[Tier B --- emergent-structure \emph{synthetic} (headline).] A fixed intent bank sampled under a Zipf popularity law, so duplication \emph{emerges} rather than being dialed. This is \textbf{not} external validity: the $0.79$ duplication rate is a property of the small intent bank and is higher than realistic traffic. External validity requires real production traces, which are not yet wired in.
+  \item[Tier C --- adversarial.] Minimal-pair stress set (number/negation/entity/antonym/tense/word-order) for false-hit measurement.
+\end{description}
+\section{Statistical protocol}
+Bootstrap 95\% confidence intervals (percentile method) on every rate; paired bootstrap for before/after deltas; Holm--Bonferroni correction across the assembled hypothesis family; a multi-seed sweep ($\geq 10$ seeds, corpus varied per seed) reporting an across-seed $t$-based interval; a committed pre-registration hash in the artifact. Bootstrap p-values are labelled CI-inversion pseudo-$p$ and floored at $10^{-4}$.
+\section{Judge evaluation}
+Three-way: student-vs-gold (the number that matters), teacher-vs-gold (oracle bias), student-vs-teacher (diagnostic), plus calibration (ECE, Brier). On the mock oracle, gold is exact.
+
+\chapter{Results}
+All figures from \texttt{aegis bench --n 300 --seed 42} on the deterministic mock provider ($Darwin/arm/Python\ 3.11$).
+\begin{table}[h]\centering\small
+\begin{tabular}{lll}
+\toprule
+KPI & Value (95\% CI) & Reading \\
+\midrule
+Cost saved (Tier B) & $93.4\%\ [90.5, 96.1]$ & at emergent dup $0.79$ (synthetic; not external) \\
+Cost saved (sweep, 10 seeds) & $89.6 \pm 0.3\%$ & across-seed $t$-95\% CI \\
+Cache hit-rate (Tier B) & $0.933$ & exact $+$ verifier-gated semantic \\
+False-hit rate (adversarial) & $0.33\ [0.15, 0.58]$ & worst-case; word-order residual the verifier can't catch \\
+Down-route quality $\Delta$ & $0.277$ & honest quality cost of routing to the small model \\
+Latency (modelled) & p50 $5$ / p95 $805$ ms & break-even hit-rate $0.006$; misses pay embedding overhead \\
+Safety pass-rate & $1.0$ & trajectory invariants \\
+Determinism & $0/300$ regressions & identical reruns \\
+Cost significance & Holm rejected ($p<10^{-4}$) & $2$-hypothesis family (cost, quality) \\
+Tier-A mechanism & P/R/F1 $=1.0$; recovery $0.99$ & planted-signal recovery (not headline) \\
+Judge student-vs-gold (\emph{diagnostic}) & $\kappa=1.0$ & mock artifact: lexical separability, \emph{not} RQ3 evidence \\
+RQ1 learned vs interpretable & cache Jaccard $0.6$, prune $0.0$ & learned $\not>$ interpretable (honest negative) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\chapter{Discussion and Threats to Validity}
+The offline results run on a deterministic mock oracle and a hashing embedder. Consequently: (i) cost/latency are \emph{modelled} from fixed constants, not measured against a real model; (ii) the distilled-judge $\kappa=1.0$ reflects that the mock's degraded answers are lexically separable (a planted token), so it is a mechanism check, not evidence for RQ3; (iii) Tier-B duplication is emergent-\emph{synthetic}, so the headline cost figure demonstrates the mechanism, not real-world savings. What \emph{is} robust: the safe-by-default cache correctness (measured false-hit rate, non-zero and bounded), determinism, fail-open safety, and the RQ1 finding that a learned graph representation did not beat the interpretable baseline on this workload.
+
+\chapter{Limitations and Future Work}
+\begin{itemize}[leftmargin=1.4em]
+  \item \textbf{Real traces / real model.} Wire named public agent-trace datasets and a real local/hosted model (mechanisms are built and unit-tested; a config switch away) to obtain external-validity numbers.
+  \item \textbf{Semantic value.} With sentence-transformer embeddings the cache would capture paraphrase-level near-duplicates, not just formatting variants.
+  \item \textbf{RQ1 decisive test.} Run both policy arms through the downstream KPIs with a paired significance test (current comparison is a set-overlap/stability proxy).
+  \item Deliberately \emph{not} done (to respect local-first / no-over-engineering): distributed serving, heavy web UI, cloud deployment.
+\end{itemize}
+
+\chapter{Conclusion}
+AEGIS is a complete, honest, local-first infrastructure layer for agent efficiency and reliability. Its engineering is real and thoroughly tested; its evaluation is unusually candid about what a mock oracle can and cannot show; and its research idea---graph-mined trajectory policies validated by a zero-LLM loop---is a legitimate, if not yet decisively won, contribution. The path to real-world impact is narrow and explicit: real traces and a real model, behind mechanisms that already exist.
+
+\begin{thebibliography}{9}
+\bibitem{gptcache} Bang, F. \emph{GPTCache: An Open-Source Semantic Cache for LLM Applications}. 2023.
+\bibitem{frugalgpt} Chen, L., Zaharia, M., Zou, J. \emph{FrugalGPT}. 2023.
+\bibitem{routellm} Ong, I. et al. \emph{RouteLLM: Learning to Route LLMs with Preference Data}. 2024.
+\bibitem{judgelm} Zhu, L. et al. \emph{JudgeLM: Fine-tuned LLMs are Scalable Judges}. 2023.
+\bibitem{prometheus} Kim, S. et al. \emph{Prometheus: Inducing Fine-grained Evaluation Capability in Language Models}. 2023.
+\bibitem{node2vec} Grover, A., Leskovec, J. \emph{node2vec: Scalable Feature Learning for Networks}. KDD 2016.
+\bibitem{litellm} BerriAI. \emph{LiteLLM: Call all LLM APIs using the OpenAI format}. 2023.
+\end{thebibliography}
+
+\appendix
+\chapter{Reproducibility}
+\begin{verbatim}
+pip install -e ".[dev]"          # numpy core + tests + gateway
+python -m pytest -q              # 137 tests, offline, ~7s
+python -m aegis.cli bench --n 300 --seed 42   # -> artifacts/{kpis.json,report.html}
+python -m aegis.cli sweep --n 150 --seed 42 --seeds 10   # across-seed CIs
+\end{verbatim}
+Environment: Python 3.11, numpy only for the core. Deterministic given \texttt{(n, seed)}. A pre-registration hash is embedded in \texttt{kpis.json} under \texttt{meta.prereg\_sha256}. The Node2Vec (RQ1 learned) arm requires \texttt{pip install -e ".[graph]"}; without it the ablation falls back to a numpy structural-feature representation.
+\end{document}

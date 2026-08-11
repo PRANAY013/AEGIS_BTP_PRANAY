@@ -1,0 +1,69 @@
+# Running AEGIS on real traces + a real model
+
+The offline benchmark (`aegis bench`) runs on a deterministic mock provider and a
+synthetic corpus, so its headline numbers are a **mechanism demonstration**, not a
+real-world claim (see [RESULTS.md](RESULTS.md) and [EVALUATION.md](EVALUATION.md)).
+This page is the **turnkey path to real external-validity numbers** — the one
+experiment that moves AEGIS from "proven plumbing" to "proven idea." Every code
+path here is built and tested; you supply a real trace file and (optionally) a real
+local model.
+
+## 1. Ingesting real traces
+
+`aegis/datasets.py` loads real conversation/agent logs into AEGIS `Scenario`s.
+Supported line formats in a JSONL file:
+
+- OpenAI: `{"messages": [{"role": "user", "content": "..."}, ...]}`
+- ShareGPT: `{"conversations": [{"from": "human", "value": "..."}, ...]}`
+
+Duplication and difficulty are **measured from the data**, never injected:
+
+```python
+from aegis.datasets import load_trace_corpus, corpus_stats
+scenarios = load_trace_corpus("your_traces.jsonl")
+print(corpus_stats(scenarios))   # -> natural_duplication_rate, n_unique_prompts, ...
+```
+
+## 2. Offline dry-run (no model, no network)
+
+A 30-conversation sample ships in `data/sample_traces.jsonl` so the whole path is
+demonstrable offline:
+
+```bash
+python -m aegis.real_bench --traces data/sample_traces.jsonl --out artifacts/real
+```
+
+**Honest result on the sample** (mock provider + hashing embedder over a
+*real-shaped* corpus): the sample's **natural duplication is 12.1%** (29 unique of
+33 prompts), and AEGIS saves **10.6% of cost** at a **0.121 hit-rate** (all exact),
+with `0/30` regressions and safety `1.0`. This is the realistic ballpark: at
+real-world duplication rates, exact caching saves *~10%*, not the 93% you see on the
+deliberately-repetitive synthetic Tier-B. Semantic value beyond exact matches
+requires real embeddings (next section).
+
+## 3. The real experiment (real model + real embeddings)
+
+```bash
+pip install -e ".[embed]"            # sentence-transformers (real embeddings)
+# start a local model server, e.g. Ollama:  ollama serve  &&  ollama pull llama3.1:8b
+bash scripts/real_run.sh your_traces.jsonl
+```
+
+`scripts/real_run.sh` points AEGIS at a local model (`provider=local`,
+`AEGIS_LOCAL_BASE_URL=http://localhost:11434/v1`) with `embedder=st`, probes the
+server, and **falls back to mock+hashing offline** if it's unreachable. With real
+embeddings the semantic cache can capture paraphrase-level near-duplicates (not just
+formatting variants), and with a real model the cost/latency numbers are **measured,
+not modelled**.
+
+## 4. What this does and does not claim
+
+| Run | Corpus | Model | Embedder | Numbers mean |
+|---|---|---|---|---|
+| `aegis bench` | synthetic (Tier-B) | mock | hashing | mechanism demo (not real savings) |
+| `real_bench` (sample, offline) | real-shaped | mock | hashing | realistic *ballpark* (~10% at 12% dup) |
+| `real_run.sh` + your traces + Ollama | **real** | **real** | **real** | **external-validity result** |
+
+Only the third row is a real efficiency claim. Duplication is always reported as
+*measured*; false-hit labels don't exist for unlabelled real traces, so that KPI is
+reported only on the adversarial set (`aegis bench`).

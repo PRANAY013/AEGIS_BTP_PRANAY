@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis"
+version = "0.1.0"
+description = "AEGIS — Agent Efficiency, Graph-Intelligence & Scoring. Local-first infra to make LLM agents cheaper and more reliable, with zero LLM cost at its own runtime."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Pranay Pandey" }]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+# The core system runs on numpy alone. These enable the HTTP gateway and optional accelerators.
+serve = ["fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
+fast = ["hnswlib>=0.8"]          # optional ANN accelerator
+embed = ["sentence-transformers>=2.5"]  # optional real embeddings
+cache = ["redis>=5.0"]           # optional cache store
+graph = ["networkx>=3.0", "node2vec>=0.4"]  # optional M3 learned ablation
+dev = ["pytest>=7.0", "httpx>=0.27", "fastapi>=0.110", "uvicorn>=0.29"]
+
+[project.scripts]
+aegis = "aegis.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aegis*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

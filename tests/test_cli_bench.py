@@ -1,0 +1,69 @@
+"""End-to-end smoke test: the full `aegis bench` pipeline must run and produce
+a well-formed KPI bundle + HTML report. Locks in cross-module integration."""
+from __future__ import annotations
+
+import json
+import os
+
+from aegis.cli import main
+
+
+def test_bench_end_to_end(tmp_path):
+    out = str(tmp_path / "artifacts")
+    rc = main(["--config", "does-not-exist.toml", "bench", "--n", "40",
+               "--seed", "1", "--out", out])
+    assert rc == 0
+
+    # artifacts exist
+    kpis_path = os.path.join(out, "kpis.json")
+    report_path = os.path.join(out, "report.html")
+    assert os.path.exists(kpis_path)
+    assert os.path.exists(report_path)
+    assert os.path.getsize(report_path) > 1000
+
+    bundle = json.load(open(kpis_path))
+    for key in ("kpis", "safety", "regression", "rq1", "gateway_metrics", "plane_a"):
+        assert key in bundle, key
+
+    kpis = bundle["kpis"]
+    assert "headline" in kpis and "cost_saved_pct" in kpis["headline"]
+    # deterministic pipeline: two identical treatment runs must not regress
+    assert bundle["regression"]["n_regressed"] == 0
+    # a cache hit-rate in [0,1]; cost saved is non-negative
+    hit = kpis["headline"]["cache_hit_rate"]["value"]
+    assert 0.0 <= hit <= 1.0
+    assert kpis["headline"]["cost_saved_pct"]["value"] >= 0.0
+    # false-hit rate is measured and reported
+    assert "false_hit_rate" in kpis["headline"]
+
+
+def test_bench_is_reproducible(tmp_path):
+    """Same seed -> identical headline cost-saved (determinism guarantee)."""
+    a = str(tmp_path / "a"); b = str(tmp_path / "b")
+    main(["bench", "--n", "40", "--seed", "7", "--out", a])
+    main(["bench", "--n", "40", "--seed", "7", "--out", b])
+    ka = json.load(open(os.path.join(a, "kpis.json")))["kpis"]["headline"]
+    kb = json.load(open(os.path.join(b, "kpis.json")))["kpis"]["headline"]
+    assert ka["cost_saved_pct"]["value"] == kb["cost_saved_pct"]["value"]
+    assert ka["cache_hit_rate"]["value"] == kb["cache_hit_rate"]["value"]
+
+
+def test_sweep_reports_across_seed_cis(tmp_path):
+    out = str(tmp_path / "sweep")
+    # explicit --seeds must be honored (default is now 10)
+    rc = main(["sweep", "--n", "30", "--seed", "1", "--seeds", "3", "--out", out])
+    assert rc == 0
+    s = json.load(open(os.path.join(out, "sweep.json")))
+    assert s["seeds"] == [1, 2, 3]
+    # t-based across-seed CIs on the variance-bearing headline KPIs
+    for k in ("cost_saved_pct", "cache_hit_rate", "downroute_quality_delta"):
+        assert k in s and "mean" in s[k] and "lo" in s[k] and "hi" in s[k]
+        assert s[k]["ci_method"] == "t-based 95%"
+        assert "sd" in s[k]
+        assert len(s[k]["values"]) == 3
+        assert s[k]["lo"] <= s[k]["mean"] <= s[k]["hi"]
+    # false-hit is structurally constant: reported with mean/SD + values, no fake CI
+    fh = s["false_hit_rate"]
+    assert "mean" in fh and "sd" in fh and len(fh["values"]) == 3
+    assert "lo" not in fh and "hi" not in fh
+    assert isinstance(fh["constant"], bool) and "note" in fh

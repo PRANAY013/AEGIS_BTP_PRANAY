@@ -1,0 +1,25 @@
+# Optional local stack. The core runs without Docker; this is a convenience.
+#   docker compose run --rm aegis            # run the offline benchmark
+#   docker compose up gateway                # serve the OpenAI-compatible gateway on :8080
+services:
+  aegis:
+    build: .
+    volumes:
+      - ./artifacts:/app/artifacts
+    command: ["python", "-m", "aegis.cli", "bench", "--n", "300"]
+
+  gateway:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      # point AEGIS's own cache store at redis (optional; defaults to in-memory)
+      - AEGIS_CACHE_STORE=redis
+    command: ["python", "-m", "aegis.cli", "gateway", "--host", "0.0.0.0", "--port", "8080"]
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"

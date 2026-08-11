@@ -1,0 +1,142 @@
+# AEGIS — Roadmap
+
+What is done, what is deliberately left undone, and what is worth doing next. Every
+extension is graded against the project's governing principles: **local-first,
+zero-runtime-LLM, and value-per-complexity** (DESIGN.md §5). "No component ships
+unless it moves a §12 headline metric or is required for correctness/safety."
+
+---
+
+## Done / complete
+
+All six modules are built, wired, and tested — 137 tests, all offline and
+deterministic; hardened through five independent adversarial-review passes.
+
+| Area | Status |
+|---|---|
+| **M0 Mock agent + workload** | Deterministic seeded ReAct agent; Tier-A planted generator, Tier-B emergent-Zipf generator, Tier-C adversarial minimal pairs (`workload.py`, `mock_agent.py`) |
+| **M1 Trace store** | SQLite spans/edges/decisions, schema-versioned, held-out `meta` labels (`store.py`, `schema.py`) |
+| **M2 AgentGate** | Exact + verifier-gated semantic cache, cascade router, shadow policy engine, fail-open (`gateway.py`, `cache.py`, `router.py`, `policy.py`) |
+| **M3 TraceGraph miner** | Interpretable subpath/fingerprint mining → policies; Node2Vec+clustering ablation; RQ1 head-to-head (`miner.py`) |
+| **M4 Eval suite** | Plane A (free: cost/latency/safety/regression) + Plane B (bounded: quality, false-hit, distilled judge vs gold + calibration) (`eval_plane_a.py`, `eval_plane_b.py`, `judge.py`) |
+| **M5 Dashboard** | Self-contained HTML report with CIs and tier labels (`dashboard/report.py`, `metrics.py`) |
+| **Dual-tier bench** | `aegis bench` runs Tier-A mechanism + Tier-B headline in one shot |
+| **Statistical protocol** | Bootstrap CIs, paired bootstrap, Cohen's κ, Holm-Bonferroni — pure numpy (`stats.py`) |
+| **Local-LLM provider** | `providers.LocalLLMProvider` — zero-cost Ollama/LM Studio/llama.cpp/vLLM path, unit-tested against a fake server (no network) |
+| **Gold-label plumbing** | `gold.py`; three-way judge eval (student/teacher/gold) + ECE/Brier |
+| **Honest false-hit** | Non-zero adversarial worst-case incl. word-order residual |
+| **Honest latency** | End-to-end p50/p95 + break-even hit-rate, embedding overhead never excluded (labelled *modelled* offline) |
+| **CLI `sweep`** | Multi-seed (≥10), corpus varied per seed, across-seed t-based 95% CI (`cli.py`) |
+| **Gateway hardening** | HTTP input validation (400/413), `/admin/policies` bearer auth (401), Prometheus `/metrics` + JSON `/stats`, structured logging, `fail_open_rate` alerting |
+| **Config robustness** | env overlay (`AEGIS_*`), per-field type coercion, clear errors on malformed TOML/JSON |
+| **Packaging** | renderer shipped inside `aegis/` (non-editable `pip install .` verified in CI) |
+| **Real-trace path** | `aegis/datasets.py` loader (OpenAI/ShareGPT JSONL) + `aegis/real_bench.py` + `scripts/real_run.sh` — turnkey real-model/real-trace run (see [REAL_RUN.md](REAL_RUN.md)); sample gives a realistic ~10% saving at 12% natural duplication |
+
+---
+
+## Deliberately NOT done (avoiding over-engineering)
+
+These were cut or deferred *on purpose* — DESIGN.md §11–18 documents each as ballast
+or a gated stretch goal. They are listed here so their absence reads as a decision,
+not an omission.
+
+- **Rust hot-path, Neo4j, Postgres, DuckDB** — cut in the adversarial design review;
+  no measured bottleneck justifies them for a single-host benchmark project.
+- **Node2Vec as the primary miner** — the ablation shows it does *not* beat the
+  interpretable baseline (recovers a subset, cache Jaccard 0.6), so it stays an ablation.
+- **Active learning for the judge** — not warranted at the current label budget.
+- **Multi-host / distributed serving** — out of scope; project is local-first,
+  single-host by design (DESIGN.md §4 non-goals).
+
+---
+
+## Possible extensions (graded by value / effort / principle-risk)
+
+Ordered roughly by value-per-effort. "Principle risk" flags whether the extension
+threatens local-first / zero-runtime-cost / no-overengineering.
+
+### High value, low principle-risk
+
+1. **Real Tier-B production traces.**
+   *Adds:* the biggest external-validity win — replaces the generated Zipf corpus
+   with named public agent/chat-trace datasets, so the headline duplication rate and
+   savings are on real traffic, not synthesized. Directly closes the top threat in
+   EVALUATION.md §7.
+   *Effort:* medium (dataset sourcing, licensing, sanitization, an ingest adapter).
+   *Principle risk:* none — stays offline/local.
+
+2. **Multi-seed sweep + pre-registration commit.**
+   *Adds:* turns single-seed point estimates into the ≥10-seed CIs the protocol
+   already supports (`stats.py` is seed-parametric); commits the pre-registration
+   hash (DESIGN.md §11.4). Pure rigor, no new code paths.
+   *Effort:* low (a loop over seeds + aggregation; machinery exists).
+   *Principle risk:* none.
+
+3. **Sentence-transformer embeddings + real paraphrase value.**
+   *Adds:* real semantic-cache value on true paraphrases (not just formatting
+   variants). The code path exists (`embedder="st"`, unit-tested against a fake);
+   this exercises it and measures the paraphrase hit-rate and its false-hit cost.
+   *Effort:* low-medium (add the dependency, run, measure).
+   *Principle risk:* low — CPU sentence-transformers stay local and zero-LLM-cost,
+   but add model weight + first-load latency; keep it opt-in.
+
+### Medium value, medium effort
+
+4. **Real hosted/local model benchmarking.**
+   *Adds:* replaces MockProvider placeholder costs with real dollar/latency figures;
+   the local path is already zero-cost by design. This is what makes the cost-saved %
+   a *dollar* claim instead of a shape claim.
+   *Effort:* medium (run a real model once for Plane B; wire cost accounting).
+   *Principle risk:* low for the local path; the hosted path is the one place a paid
+   API is touched (offline-only, one-time, dev budget) — consistent with §7 M4.
+
+5. **Prune-recommend A/B enforcement.**
+   *Adds:* today prune is *recommend-only* (safe by design — replay cannot validate a
+   prune, DESIGN.md §11.7). A live A/B with a task-success oracle would let prune
+   policies graduate from shadow to enforcement with a measured task-success delta.
+   *Effort:* medium (A/B harness + oracle).
+   *Principle risk:* low if kept behind the shadow→A/B→enforce gate; do **not** allow
+   silent hot-path mutation.
+
+6. **Richer verifier (cross-encoder / NLI).**
+   *Adds:* would catch the word-order and subtler semantic minimal pairs the current
+   bag-of-tokens verifier misses, lowering the 0.33 adversarial false-hit rate.
+   *Effort:* medium (add a small NLI/cross-encoder, keep it CPU).
+   *Principle risk:* medium — a cross-encoder per semantic hit adds latency and a
+   model dependency on the hot path; must stay under the break-even budget and remain
+   opt-in, or it violates zero-runtime-cost intent.
+
+### Lower priority / higher principle-risk
+
+7. **Learned router.**
+   *Adds:* the router is currently heuristic + judge-gate; a learned difficulty
+   classifier *might* lower the mis-route/quality-Δ cost. DESIGN.md §18 gates this on
+   first *measuring the heuristic's mis-route ceiling* — do that before building it.
+   *Effort:* medium-high (labels, training, calibration, mis-route reporting).
+   *Principle risk:* medium — adds a model + label budget; justify only if the
+   heuristic ceiling is shown to be the bottleneck.
+
+8. **Prometheus metrics export.**
+   *Adds:* production-style observability (`/metrics` scrape) for fail-open-rate,
+   hit-rate, latency. Nice for a real deployment.
+   *Effort:* low-medium.
+   *Principle risk:* low, but low value for a benchmark-driven single-host project —
+   the dashboard already surfaces the same numbers. Build only if AEGIS is actually
+   deployed against live traffic.
+
+9. **Distributed / multi-host serving.**
+   *Adds:* horizontal scale.
+   *Effort:* high.
+   *Principle risk:* **high** — directly contradicts the local-first, single-host
+   non-goal (DESIGN.md §4). Only pursue if the project's scope genuinely changes from
+   "benchmark platform" to "production service."
+
+---
+
+## Decision guidance
+
+If the goal is a stronger **BTP defense**, do #1 and #2 first — they convert the
+single-seed synthetic result into a multi-seed real-trace result and cost the least.
+#3 and #4 make the cache and cost claims concrete. Everything from #6 onward trades
+against the zero-runtime-cost principle and should wait for a *measured* need, exactly
+as the design intends.

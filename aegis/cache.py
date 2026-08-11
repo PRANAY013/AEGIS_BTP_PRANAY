@@ -1,0 +1,225 @@
+"""M2 caching layer: exact cache, semantic cache, and the safety verifier.
+
+Safe-by-default is the whole point (DESIGN.md §5, §7 M2):
+  * The **exact cache** keys on the full normalized request hash. It can only ever
+    return the answer to a byte-identical request, so it is always correct.
+  * The **semantic cache** is the risky one — it serves the answer of a *similar*
+    (not identical) past request. To bound false hits (council finding C1), every
+    candidate above the similarity threshold must ALSO pass a second-stage
+    ``HeuristicVerifier`` minimal-pair guard before it is served.
+
+Everything here is numpy-only and offline; Redis is an optional, lazily-imported
+store for the exact cache and silently falls back to memory if unavailable.
+"""
+from __future__ import annotations
+
+import re
+import time
+from collections import Counter, OrderedDict
+from dataclasses import asdict
+from typing import Optional
+
+import numpy as np
+
+from .providers import ChatResponse
+from .schema import new_id
+
+# --- minimal-pair guard vocabulary -----------------------------------------
+# Capitalized tokens that are almost always sentence-initial / function words
+# rather than entities. Excluding them stops the guard from rejecting harmless
+# near-duplicates like "What is X?" vs "what is X" while still catching real
+# entity swaps (France -> Germany).
+_ENTITY_STOPLIST = frozenset(
+    {
+        "The", "A", "An", "This", "That", "These", "Those", "It", "Its",
+        "What", "Where", "When", "Who", "Whom", "Whose", "Why", "How", "Which",
+        "Is", "Are", "Was", "Were", "Do", "Does", "Did", "Can", "Could",
+        "Would", "Should", "Will", "Shall", "May", "Might", "Must", "Has",
+        "Have", "Had", "If", "In", "On", "At", "To", "For", "And", "Or", "But",
+        "I", "We", "You", "He", "She", "They", "My", "Your", "Our", "Their",
+        "Please", "Give", "Tell", "List", "Explain", "Describe", "Write",
+    }
+)
+
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_NEGATION_RE = re.compile(r"\bno\b|\bnot\b|\bnever\b|\bnone\b|n't")
+_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z'\-]*\b")
+
+# Function words ignored when comparing content tokens (so pure formatting
+# differences don't block a safe hit, but content-word changes do). Auxiliary
+# verbs (is/was/...) are intentionally NOT here: an is->was change is a tense
+# change that alters the answer, so it must be treated as a content difference.
+_CONTENT_STOP = frozenset(
+    "a an the of to in on at for and or "
+    "how what why when where who which that this these those it its as by with from "
+    "i you he she they we me my your our their".split()
+)
+
+
+class HeuristicVerifier:
+    """Minimal-pair guard: reject a semantic hit if the two prompts differ in a
+    way that almost certainly changes the answer.
+
+    We check three cheap, high-precision signals (DESIGN.md §7 M2, C1):
+      * **numbers** differ (multiset)     — "add 2 and 3" vs "add 2 and 4",
+      * **negation** count differs        — "is it safe" vs "is it not safe",
+      * **capitalized entity** set differs — "capital of France" vs "of Germany".
+
+    ``verify`` returns True (safe to serve the cached answer) ONLY when none of
+    those differ. It is intentionally conservative: a wrongly-rejected hit only
+    costs a cache miss, whereas a wrongly-served hit is a correctness failure.
+    """
+
+    def _numbers(self, text: str) -> Counter:
+        return Counter(_NUMBER_RE.findall(text))
+
+    def _negations(self, text: str) -> int:
+        return len(_NEGATION_RE.findall(text.lower()))
+
+    def _entities(self, text: str) -> frozenset:
+        toks = _WORD_RE.findall(text)
+        return frozenset(t for t in toks if t[:1].isupper() and t not in _ENTITY_STOPLIST)
+
+    def _content_tokens(self, text: str) -> frozenset:
+        """Lowercased content words (minus function words). Differences here are
+        high-precision signals of a changed answer: antonyms (increase/decrease),
+        entity swaps (france/germany), and added content words (tense: 'was')."""
+        return frozenset(
+            t.lower() for t in _WORD_RE.findall(text) if t.lower() not in _CONTENT_STOP
+        )
+
+    def verify(self, query_text: str, cached_query_text: str) -> bool:
+        if self._numbers(query_text) != self._numbers(cached_query_text):
+            return False
+        if self._negations(query_text) != self._negations(cached_query_text):
+            return False
+        # Content-token equality subsumes the entity check and also catches
+        # antonym/tense/content-word swaps. It still admits formatting-only
+        # variants (identical content tokens). Word-ORDER changes with the same
+        # token set are the known residual risk -- measured, not hidden (§11.1).
+        if self._content_tokens(query_text) != self._content_tokens(cached_query_text):
+            return False
+        return True
+
+
+class ExactCache:
+    """TTL + max-entries (LRU) map ``exact_key -> ChatResponse``.
+
+    In-memory by default; if ``config.cache_store == "redis"`` it lazily tries to
+    connect to Redis and silently falls back to memory on any failure (Redis is
+    an optional dependency, and AEGIS must run fully offline out of the box).
+    """
+
+    def __init__(self, config):
+        self.ttl_s = float(getattr(config, "cache_ttl_s", 3600.0))
+        self.max_entries = int(getattr(config, "cache_max_entries", 10000))
+        self._mem: "OrderedDict[str, tuple[ChatResponse, float]]" = OrderedDict()
+        self._redis = None
+        if getattr(config, "cache_store", "memory") == "redis":
+            self._redis = self._try_redis(getattr(config, "redis_url", ""))
+
+    @staticmethod
+    def _try_redis(url: str):
+        try:
+            import redis  # lazy, optional
+
+            client = redis.Redis.from_url(url)
+            client.ping()
+            return client
+        except Exception:
+            return None  # fall back to memory
+
+    # --- redis (de)serialization ---
+    @staticmethod
+    def _to_json(resp: ChatResponse) -> str:
+        import json
+
+        return json.dumps(asdict(resp))
+
+    @staticmethod
+    def _from_json(raw) -> ChatResponse:
+        import json
+
+        return ChatResponse(**json.loads(raw))
+
+    def get(self, key: str) -> Optional[ChatResponse]:
+        if self._redis is not None:
+            raw = self._redis.get(f"aegis:exact:{key}")
+            return self._from_json(raw) if raw is not None else None
+        item = self._mem.get(key)
+        if item is None:
+            return None
+        resp, ts = item
+        if self.ttl_s > 0 and (time.time() - ts) > self.ttl_s:
+            del self._mem[key]  # expired
+            return None
+        self._mem.move_to_end(key)  # LRU touch
+        return resp
+
+    def put(self, key: str, resp: ChatResponse) -> None:
+        if self._redis is not None:
+            ttl = max(1, int(self.ttl_s)) if self.ttl_s > 0 else None
+            self._redis.set(f"aegis:exact:{key}", self._to_json(resp), ex=ttl)
+            return
+        self._mem[key] = (resp, time.time())
+        self._mem.move_to_end(key)
+        while len(self._mem) > self.max_entries:
+            self._mem.popitem(last=False)  # evict LRU
+
+    def __len__(self) -> int:
+        return len(self._mem)
+
+
+class SemanticCache:
+    """ANN-backed cache that serves the answer of a *similar* prior request.
+
+    A lookup is a hit only when the top-1 neighbour clears the similarity
+    threshold AND the verifier confirms the two prompts are a true match. Entries
+    carry a timestamp so an expired top-1 is treated as a miss (the brute-force
+    index has no delete, so TTL is enforced on read).
+    """
+
+    def __init__(self, embedder, index, threshold: float, verifier: HeuristicVerifier,
+                 ttl_s: float = 3600.0):
+        self.embedder = embedder
+        self.index = index
+        self.threshold = float(threshold)
+        self.verifier = verifier
+        self.ttl_s = float(ttl_s)
+        self._entries: dict[str, dict] = {}  # id -> {query, resp, ts}
+
+    def put(self, semantic_text: str, embedding: np.ndarray, resp: ChatResponse) -> None:
+        entry_id = new_id("sc_")
+        self.index.add(entry_id, np.asarray(embedding, dtype=np.float32))
+        self._entries[entry_id] = {
+            "query": semantic_text,
+            "resp": resp,
+            "ts": time.time(),
+        }
+
+    def lookup(self, semantic_text: str, embedding: np.ndarray):
+        """Return (hit, resp, similarity, matched_query, verifier_pass).
+
+        * miss below threshold -> (False, None, sim, matched_query, None)
+        * above threshold but verifier fails -> (False, None, sim, matched_query, False)
+        * above threshold and verifier passes -> (True, resp, sim, matched_query, True)
+        """
+        top = self.index.query(np.asarray(embedding, dtype=np.float32), k=1)
+        if not top:
+            return (False, None, 0.0, None, None)
+        entry_id, sim = top[0]
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            return (False, None, float(sim), None, None)
+        if self.ttl_s > 0 and (time.time() - entry["ts"]) > self.ttl_s:
+            return (False, None, float(sim), entry["query"], None)  # expired
+        matched_query = entry["query"]
+        if sim < self.threshold:
+            return (False, None, float(sim), matched_query, None)
+        verifier_pass = self.verifier.verify(semantic_text, matched_query)
+        if not verifier_pass:
+            return (False, None, float(sim), matched_query, False)
+        return (True, entry["resp"], float(sim), matched_query, True)
+
+    def __len__(self) -> int:
+        return len(self._entries)
