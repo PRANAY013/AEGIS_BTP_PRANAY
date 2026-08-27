@@ -50,11 +50,13 @@ ACTION_CACHE_ELIGIBLE = "cache-eligible"
 ACTION_DOWNROUTE = "downroute"
 ACTION_PRUNE_RECOMMEND = "prune-recommend"
 ACTION_RISK_FLAG = "risk-flag"
+ACTION_ENRICH = "enrich"
 ALL_ACTIONS = [
     ACTION_CACHE_ELIGIBLE,
     ACTION_DOWNROUTE,
     ACTION_PRUNE_RECOMMEND,
     ACTION_RISK_FLAG,
+    ACTION_ENRICH,
 ]
 
 
@@ -126,6 +128,37 @@ class Trace:
 
 
 @dataclass
+class Experience:
+    """Validated trajectory fragment eligible for TPE retrieval."""
+
+    experience_id: str
+    trace_id: str
+    fragment_ids: list[str] = field(default_factory=list)
+    namespace: str = "default"
+    toolset_fingerprint: Optional[str] = None
+    state_signature: Optional[str] = None
+    outcome: str = OUTCOME_OK
+    oracle_version: Optional[str] = None
+    admission_status: str = "pending"
+    success_rate: float = 0.0
+    support: int = 0
+    redaction_version: Optional[str] = None
+    expires_at: Optional[float] = None
+
+@dataclass
+class Lesson:
+    """Deterministic, bounded procedural guidance derived from validated experience."""
+
+    lesson_id: str
+    kind: str
+    template_version: str = "coach-v1"
+    evidence_summary: dict = field(default_factory=dict)
+    source_fragment_ids: list[str] = field(default_factory=list)
+    rendered_hash: Optional[str] = None
+    token_count: int = 0
+    safety_status: str = "pending"
+
+@dataclass
 class Decision:
     """AEGIS's own decision metadata for one LLM request (per DESIGN.md §9.1)."""
 
@@ -138,3 +171,12 @@ class Decision:
     policy_applied: Optional[str] = None
     shadow: bool = True
     fail_open: bool = False
+    # TPE enrichment metadata
+    enrichment_eligible: bool = False
+    enrichment_applied: bool = False
+    enrichment_policy_id: Optional[str] = None
+    enrichment_lesson_id: Optional[str] = None
+    enrichment_retrieval_scores: list[float] = field(default_factory=list)
+    enrichment_added_tokens: int = 0
+    enrichment_retrieval_latency_ms: float = 0.0
+    enrichment_rejection_reason: Optional[str] = None
