@@ -77,6 +77,7 @@ class MockAgent:
         executed = 0
         truncated = False
         clock = started
+        conversation: list[dict] = []
 
         for step in scenario.steps:
             if executed >= self.MAX_STEPS:
@@ -120,11 +121,26 @@ class MockAgent:
 
             elif stype == "llm":
                 prompt = step.get("prompt", "")
+                supplied = step.get("messages")
+                if isinstance(supplied, list) and supplied:
+                    messages = [dict(m) for m in supplied if isinstance(m, dict)]
+                else:
+                    messages = list(conversation) + [{"role": "user", "content": prompt}]
                 result = self.gateway.chat(
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=messages,
                     trace_id=trace_id, session_id=session_id,
                     agent_id=self.agent_id, parent_id=prev_sid,
                 )
+                # Keep history for subsequent synthetic steps (real-trace steps
+                # carry their own explicit prefix, so this is ignored there).
+                assistant_msg: dict = {
+                    "role": "assistant",
+                    "content": getattr(result.response, "text", None),
+                }
+                tool_calls = getattr(result.response, "tool_calls", None)
+                if tool_calls:
+                    assistant_msg["tool_calls"] = list(tool_calls)
+                conversation = messages + [assistant_msg]
                 sid = result.span_id  # gateway already appended the llm span
                 label = f"llm:{getattr(result.response, 'model', None) or 'unknown'}"
                 last_span, last_kind = None, KIND_LLM

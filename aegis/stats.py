@@ -11,19 +11,39 @@ from __future__ import annotations
 import numpy as np
 
 
+def _cluster_boot_means(d: np.ndarray, clusters: np.ndarray, iters: int, seed: int) -> np.ndarray:
+    """Cluster-resample (episode/trace block bootstrap) means of ``d``."""
+    uniq = list(dict.fromkeys(clusters.tolist()))
+    sums = np.array([d[clusters == c].sum() for c in uniq], dtype=float)
+    counts = np.array([int((clusters == c).sum()) for c in uniq], dtype=float)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(uniq), size=(iters, len(uniq)))
+    return sums[idx].sum(axis=1) / counts[idx].sum(axis=1)
+
+
 def bootstrap_ci(
-    data: list[float], iters: int = 10000, ci: float = 0.95, seed: int = 0
+    data: list[float], iters: int = 10000, ci: float = 0.95, seed: int = 0,
+    clusters: list | None = None,
 ) -> dict:
     """Mean of `data` with a percentile bootstrap CI.
 
-    Non-finite values (NaN/inf) are dropped before resampling so a single bad
-    value can't silently poison the estimate. Constant (or single-item) data
-    collapses to lo == hi == mean, which is the honest answer: there is no
-    sampling variability to estimate. If nothing finite remains, every field is
-    NaN with n == 0 (the statistic is undefined, not zero).
+    When ``clusters`` (e.g. trace/episode ids, one per observation) is supplied,
+    whole clusters are resampled as blocks so correlated steps inside one trace
+    are not treated as independent samples. Non-finite observations are dropped
+    before resampling; constant/single-item data collapses to lo == hi == mean;
+    if nothing finite remains every field is NaN with n == 0.
     """
     arr = np.asarray(list(data), dtype=float)
-    arr = arr[np.isfinite(arr)]
+    cl = None
+    if clusters is not None:
+        cl = np.asarray(list(clusters), dtype=object)
+        if cl.size != arr.size:
+            raise ValueError("clusters must have the same length as data")
+        mask = np.isfinite(arr)
+        arr = arr[mask]
+        cl = cl[mask]
+    else:
+        arr = arr[np.isfinite(arr)]
     n = int(arr.size)
     if n == 0:
         nan = float("nan")
@@ -31,9 +51,12 @@ def bootstrap_ci(
     mean = float(arr.mean())
     if n == 1 or bool(np.all(arr == arr[0])):
         return {"mean": mean, "lo": mean, "hi": mean, "n": n}
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(iters, n))
-    means = arr[idx].mean(axis=1)
+    if cl is not None:
+        means = _cluster_boot_means(arr, cl, iters, seed)
+    else:
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, n, size=(iters, n))
+        means = arr[idx].mean(axis=1)
     alpha = (1.0 - ci) / 2.0
     return {
         "mean": mean,
@@ -43,21 +66,38 @@ def bootstrap_ci(
     }
 
 
+def cluster_bootstrap_ci(
+    data: list[float], clusters: list, iters: int = 10000, ci: float = 0.95, seed: int = 0
+) -> dict:
+    """Explicit trace/episode-clustered bootstrap CI (wrapper over bootstrap_ci)."""
+    return bootstrap_ci(data, iters=iters, ci=ci, seed=seed, clusters=clusters)
+
+
 def paired_bootstrap(
-    a: list[float], b: list[float], iters: int = 10000, ci: float = 0.95, seed: int = 0
+    a: list[float], b: list[float], iters: int = 10000, ci: float = 0.95, seed: int = 0,
+    clusters: list | None = None,
 ) -> dict:
     """Paired bootstrap on the elementwise delta (a - b).
 
-    Used for before->after comparisons where a[i] and b[i] are the SAME request
-    under two regimes (baseline vs AEGIS); pairing removes per-request variance.
-    `p_two_sided` is the bootstrap p-value: twice the smaller tail mass of the
-    resampled mean-delta distribution relative to 0.
+    When ``clusters`` is supplied the paired deltas are resampled by whole
+    cluster (trace/episode), preserving within-episode correlation.
+    `p_two_sided` is twice the smaller tail mass relative to 0.
     """
     aa = np.asarray(list(a), dtype=float)
     bb = np.asarray(list(b), dtype=float)
     n = int(min(aa.size, bb.size))
     d = aa[:n] - bb[:n]
-    d = d[np.isfinite(d)]  # drop pairs with a non-finite delta before resampling
+    cl = None
+    if clusters is not None:
+        cl = np.asarray(list(clusters), dtype=object)
+        if cl.size < n:
+            raise ValueError("clusters must have at least as many entries as paired observations")
+        cl = cl[:n]
+        mask = np.isfinite(d)
+        d = d[mask]
+        cl = cl[mask]
+    else:
+        d = d[np.isfinite(d)]  # drop pairs with a non-finite delta before resampling
     n = int(d.size)
     if n == 0:
         nan = float("nan")
@@ -67,9 +107,12 @@ def paired_bootstrap(
         # No variability: a constant non-zero shift is maximally significant.
         p = 0.0 if d[0] != 0.0 else 1.0
         return {"mean_delta": mean_delta, "lo": mean_delta, "hi": mean_delta, "p_two_sided": p}
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(iters, n))
-    boot = d[idx].mean(axis=1)
+    if cl is not None:
+        boot = _cluster_boot_means(d, cl, iters, seed)
+    else:
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, n, size=(iters, n))
+        boot = d[idx].mean(axis=1)
     alpha = (1.0 - ci) / 2.0
     p_left = float(np.mean(boot <= 0.0))
     p_right = float(np.mean(boot >= 0.0))
@@ -80,6 +123,14 @@ def paired_bootstrap(
         "hi": float(np.quantile(boot, 1.0 - alpha)),
         "p_two_sided": p,
     }
+
+
+def cluster_paired_bootstrap(
+    a: list[float], b: list[float], clusters: list, iters: int = 10000,
+    ci: float = 0.95, seed: int = 0,
+) -> dict:
+    """Explicit trace/episode-clustered paired bootstrap wrapper."""
+    return paired_bootstrap(a, b, iters=iters, ci=ci, seed=seed, clusters=clusters)
 
 
 def cohen_kappa(y1: list[int], y2: list[int]) -> float:

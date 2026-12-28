@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import dataclasses
 
-from aegis.cli import main
+import pytest
+
+from aegis.cli import _grouped_split, _judge_eval, main
+from aegis.config import AegisConfig
 
 
 def test_bench_end_to_end(tmp_path):
@@ -46,6 +50,21 @@ def test_bench_is_reproducible(tmp_path):
     kb = json.load(open(os.path.join(b, "kpis.json")))["kpis"]["headline"]
     assert ka["cost_saved_pct"]["value"] == kb["cost_saved_pct"]["value"]
     assert ka["cache_hit_rate"]["value"] == kb["cache_hit_rate"]["value"]
+
+
+def test_grouped_split_keeps_prompt_groups_together():
+    groups = ["g1", "g1", "g2", "g2", "g3", "g3", "g4", "g4", "g5", "g5"]
+    dev, test = _grouped_split(groups, seed=7)
+    assert dev and test
+    assert set(groups[i] for i in dev).isdisjoint({groups[i] for i in test})
+    assert sorted(dev + test) == list(range(len(groups)))
+    assert _grouped_split(groups, seed=7) == (dev, test)
+
+
+def test_judge_eval_refuses_mock_gold_on_real_provider():
+    cfg = dataclasses.replace(AegisConfig(), provider="local")
+    with pytest.raises(RuntimeError, match="gold labels"):
+        _judge_eval(cfg, ["q1", "q2"])
 
 
 def test_sweep_reports_across_seed_cis(tmp_path):

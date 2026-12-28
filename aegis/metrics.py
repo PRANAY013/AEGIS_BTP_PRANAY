@@ -48,11 +48,11 @@ def _round(obj: Any, ndigits: int = 4) -> Any:
 
 
 def _bootstrap_pct_ci(base: list[float], aegis: list[float], iters: int = 10000,
-                      seed: int = 0, ci: float = 0.95) -> dict:
+                      seed: int = 0, ci: float = 0.95, clusters: list | None = None) -> dict:
     """Bootstrap CI for the AGGREGATE cost-saved percentage over paired requests.
 
-    Resamples request indices and recomputes 100*sum(base-aegis)/sum(base), so
-    the CI reflects the same aggregate ratio that the point estimate reports.
+    Resamples request (or whole trace/episode cluster) indices and recomputes
+    100*sum(base-aegis)/sum(base), matching the point estimate.
     """
     b = np.asarray(base, dtype=float)
     a = np.asarray(aegis, dtype=float)
@@ -63,10 +63,20 @@ def _bootstrap_pct_ci(base: list[float], aegis: list[float], iters: int = 10000,
     value = 100.0 * float((b - a).sum()) / float(b.sum())
     if bool(np.all(b == b[0])) and bool(np.all(a == a[0])):
         return {"value": value, "lo": value, "hi": value}
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(iters, n))
-    bs = b[idx].sum(axis=1)
-    as_ = a[idx].sum(axis=1)
+    if clusters is not None:
+        cl = np.asarray(list(clusters), dtype=object)[:n]
+        uniq = list(dict.fromkeys(cl.tolist()))
+        b_sum = np.array([b[cl == c].sum() for c in uniq], dtype=float)
+        a_sum = np.array([a[cl == c].sum() for c in uniq], dtype=float)
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, len(uniq), size=(iters, len(uniq)))
+        bs = b_sum[idx].sum(axis=1)
+        as_ = a_sum[idx].sum(axis=1)
+    else:
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, n, size=(iters, n))
+        bs = b[idx].sum(axis=1)
+        as_ = a[idx].sum(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         pct = np.where(bs > 0, 100.0 * (bs - as_) / bs, 0.0)
     alpha = (1.0 - ci) / 2.0
@@ -74,9 +84,9 @@ def _bootstrap_pct_ci(base: list[float], aegis: list[float], iters: int = 10000,
             "hi": float(np.quantile(pct, 1.0 - alpha))}
 
 
-def _rate_with_ci(indicators: list[int], seed: int = 0) -> dict:
-    """A 0/1 rate reported as {value, lo, hi} via a bootstrap CI."""
-    ci = stats.bootstrap_ci([float(x) for x in indicators], seed=seed)
+def _rate_with_ci(indicators: list[int], seed: int = 0, clusters: list | None = None) -> dict:
+    """A 0/1 rate reported as {value, lo, hi} via a (cluster) bootstrap CI."""
+    ci = stats.bootstrap_ci([float(x) for x in indicators], seed=seed, clusters=clusters)
     return {"value": ci["mean"], "lo": ci["lo"], "hi": ci["hi"], "n": ci["n"]}
 
 
@@ -180,12 +190,19 @@ def compute_kpis(baseline_store, treatment_store, gateway_metrics: dict | None =
 
     # --- cost saved % + honest latency, from the free Plane-A replay ---
     n_requests = 0
+    trace_clusters = None
+    hit_ind: list[int] = []
     if plane_a is not None:
         base = plane_a.get("per_request_baseline_cost", [])
         aegis = plane_a.get("per_request_aegis_cost", [])
+        trace_clusters = plane_a.get("per_request_trace_id")
         n_requests = int(plane_a.get("n", len(base)))
-        headline["cost_saved_pct"] = _bootstrap_pct_ci(base, aegis, seed=seed)
-        cost_abs = dict(stats.paired_bootstrap(base, aegis, seed=seed))
+        headline["cost_saved_pct"] = _bootstrap_pct_ci(
+            base, aegis, seed=seed, clusters=trace_clusters
+        )
+        cost_abs = dict(stats.paired_bootstrap(
+            base, aegis, seed=seed, clusters=trace_clusters
+        ))
         # Floor the CI-inversion pseudo-p at 1e-4 (consistent with the Holm block);
         # a bootstrap p of exactly 0.0 overstates certainty.
         if "p_two_sided" in cost_abs and cost_abs["p_two_sided"] == cost_abs["p_two_sided"]:
@@ -193,7 +210,9 @@ def compute_kpis(baseline_store, treatment_store, gateway_metrics: dict | None =
         headline["cost_saved_abs"] = cost_abs
         # per-request hit indicator: served at 0 cost while baseline paid > 0.
         hit_ind = [1 if (a == 0.0 and b > 0.0) else 0 for a, b in zip(aegis, base)]
-        headline["cache_hit_rate"] = _rate_with_ci(hit_ind, seed=seed)
+        headline["cache_hit_rate"] = _rate_with_ci(
+            hit_ind, seed=seed, clusters=trace_clusters
+        )
         headline["latency"] = {
             "p50_baseline_ms": float(plane_a.get("latency_p50_baseline_ms", 0.0)),
             "p95_baseline_ms": float(plane_a.get("latency_p95_baseline_ms", 0.0)),
@@ -212,19 +231,32 @@ def compute_kpis(baseline_store, treatment_store, gateway_metrics: dict | None =
     # --- false-hit rate (semantic-cache correctness risk) ---
     # Wilson 95% CI computed over the number of SERVED hits (the population at
     # risk of a false hit), not over all adversarial pairs.
+    false_hits_served = false_hits_count = 0
     if false_hit is not None:
         fhr = float(false_hit.get("false_hit_rate", 0.0))
         hr = float(false_hit.get("hit_rate", 0.0))
         n = int(false_hit.get("n", 0))
-        served = int(round(hr * n))
-        false = int(round(fhr * served))
-        lo, hi = _wilson_ci(false, served)
+        # Raw integer counts (never reconstructed from rounded floats).
+        if "hits" in false_hit:
+            served = int(false_hit["hits"])
+        else:
+            served = int(round(hr * n))
+        if "false_hits_count" in false_hit:
+            false_count = int(false_hit["false_hits_count"])
+        elif isinstance(false_hit.get("false_hits"), list):
+            false_count = len(false_hit["false_hits"])
+        else:
+            false_count = int(round(fhr * served))
+        false_hits_served, false_hits_count = served, false_count
+        lo, hi = _wilson_ci(false_count, served)
         headline["false_hit_rate"] = {
             "value": fhr,
             "lo": lo,
             "hi": hi,
             "hit_rate": hr,
             "n": n,
+            "hits": served,
+            "false_hits": false_count,
         }
 
     # --- down-route quality delta (the true cost of down-routing) ---
@@ -259,25 +291,47 @@ def compute_kpis(baseline_store, treatment_store, gateway_metrics: dict | None =
             "lexical separability of the planted `::DEGRADED` token -- a MECHANISM "
             "check, NOT RQ3 distilled-quality evidence.")
 
-    # --- Holm-Bonferroni across the paired hypotheses we actually have ---
-    # DESIGN.md §11.4 claims a multiple-comparison correction; assemble the
-    # available paired p-values and apply it. Bootstrap p's are CI-inversion
-    # pseudo-p and are floored at 1e-4 (never printed as 0.0).
+    # --- Holm-Bonferroni across the FULL family of available hypotheses ---
+    # One family covers cost, cache hit-rate, latency, routed quality, and
+    # false-hit rate; bootstrap p's are CI-inversion pseudo-p floored at 1e-4.
     sig_metrics: list[str] = []
     sig_pvals: list[float] = []
+
+    def _add_sig(metric: str, p):
+        if p is None or p != p:  # skip NaN/undefined
+            return
+        sig_metrics.append(metric)
+        sig_pvals.append(max(float(p), 1e-4))
+
     if "cost_saved_abs" in headline:
-        sig_metrics.append("cost_saved_abs")
-        sig_pvals.append(max(float(headline["cost_saved_abs"].get("p_two_sided", 1.0)), 1e-4))
+        _add_sig("cost_saved_abs", headline["cost_saved_abs"].get("p_two_sided"))
+    if plane_a is not None and hit_ind:
+        hp = stats.paired_bootstrap(
+            hit_ind, [0.0] * len(hit_ind), seed=seed, clusters=trace_clusters
+        )
+        _add_sig("cache_hit_rate", hp.get("p_two_sided"))
+    if plane_a is not None:
+        base_lat = plane_a.get("per_request_baseline_latency", [])
+        aegis_lat = plane_a.get("per_request_aegis_latency", [])
+        if base_lat and aegis_lat:
+            lp = stats.paired_bootstrap(
+                base_lat, aegis_lat, seed=seed, clusters=trace_clusters
+            )
+            _add_sig("latency_delta", lp.get("p_two_sided"))
     if quality is not None and quality.get("large_correct") and quality.get("small_correct"):
         qp = stats.paired_bootstrap(quality["large_correct"], quality["small_correct"], seed=seed)
-        sig_metrics.append("downroute_quality_delta")
-        sig_pvals.append(max(float(qp.get("p_two_sided", 1.0)), 1e-4))
+        _add_sig("downroute_quality_delta", qp.get("p_two_sided"))
+    if false_hits_served > 0:
+        f_ind = [1] * false_hits_count + [0] * (false_hits_served - false_hits_count)
+        fp = stats.paired_bootstrap(f_ind, [0.0] * len(f_ind), seed=seed)
+        _add_sig("false_hit_rate", fp.get("p_two_sided"))
     if sig_pvals:
         headline["significance"] = {
             "metrics": sig_metrics,
             "pvalues": sig_pvals,
             "rejected": stats.holm_bonferroni(sig_pvals),
             "method": "holm-bonferroni",
+            "family_size": len(sig_pvals),
             "note": "bootstrap p-values are CI-inversion pseudo-p, floored at 1e-4.",
         }
 

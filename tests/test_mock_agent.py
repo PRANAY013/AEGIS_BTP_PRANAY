@@ -97,3 +97,31 @@ def test_run_workload_batch(tmp_path):
     tids = run_workload(agent, scenarios)
     assert len(tids) == 15
     assert store.counts()["traces"] == 15
+
+
+class _RecordingGateway(FakeGateway):
+    def __init__(self, store):
+        super().__init__(store)
+        self.calls = []
+
+    def chat(self, messages, **kwargs):
+        self.calls.append([dict(m) for m in messages])
+        return super().chat(messages, **kwargs)
+
+
+def test_llm_steps_accumulate_conversation_history(tmp_path):
+    store = _store(tmp_path)
+    gw = _RecordingGateway(store)
+    agent = MockAgent(gw, store)
+    sc = _mk("multi-turn", [
+        {"type": "plan", "name": "p"},
+        {"type": "llm", "prompt": "first question"},
+        {"type": "llm", "prompt": "second question"},
+    ])
+    agent.run(sc)
+    assert len(gw.calls) == 2
+    assert gw.calls[0] == [{"role": "user", "content": "first question"}]
+    assert [m["role"] for m in gw.calls[1]] == ["user", "assistant", "user"]
+    assert gw.calls[1][0]["content"] == "first question"
+    assert gw.calls[1][1]["content"]  # prior assistant reply retained
+    assert gw.calls[1][2]["content"] == "second question"

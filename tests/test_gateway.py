@@ -7,12 +7,11 @@ import pytest
 
 from aegis.config import AegisConfig
 from aegis.gateway import ChatResult, Gateway
-from aegis.providers import ChatResponse
+from aegis.providers import ProviderError
 from aegis.schema import (
     CACHE_EXACT_HIT,
     CACHE_MISS,
     CACHE_SEMANTIC_HIT,
-    ROUTE_LARGE,
     ROUTE_SMALL,
 )
 from aegis.store import TraceStore
@@ -33,6 +32,80 @@ def _chat(gw, text, **kw):
 
 
 # --------------------------------------------------------------- miss + populate
+def _chat_agent(gw, text, agent_id="a1", **kw):
+    return gw.chat(_msgs(text), trace_id="tr1", session_id="se1",
+                   agent_id=agent_id, **kw)
+
+
+# --------------------------------------------------------------- cache isolation
+def test_auto_route_small_does_not_poison_explicit_large_key(tmp_path):
+    gw, _ = _gateway(tmp_path)
+    first = _chat_agent(gw, "the same prompt", cache_mode="exact")
+    assert first.cache_result == CACHE_MISS
+    assert first.route_chosen == ROUTE_SMALL
+    # Explicitly request the large model with the same text: this was the old
+    # poisoning path where a small response was cached under the large key.
+    second = gw.chat(_msgs("the same prompt"), trace_id="tr1", session_id="se1",
+                     agent_id="a1", cache_mode="exact",
+                     requested_model=gw.config.large_model)
+    assert second.cache_result == CACHE_MISS
+    assert second.response.cost > 0.0
+    # And an identical auto request still hits with the origin route attached.
+    third = _chat_agent(gw, "the same prompt", cache_mode="exact")
+    assert third.cache_result == CACHE_EXACT_HIT
+    assert third.route_chosen == ROUTE_SMALL
+    assert third.origin_route == ROUTE_SMALL
+
+
+def test_exact_cache_isolation_by_agent_tools_and_params(tmp_path):
+    gw, _ = _gateway(tmp_path)
+    prompt = "What is the capital of France?"
+    first = _chat_agent(gw, prompt, agent_id="a1", cache_mode="exact")
+    assert first.cache_result == CACHE_MISS
+    assert _chat_agent(gw, prompt, agent_id="a1", cache_mode="exact").cache_result == CACHE_EXACT_HIT
+
+    # different agent
+    assert _chat_agent(gw, prompt, agent_id="a2", cache_mode="exact").cache_result == CACHE_MISS
+    # different toolset
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    res_tools = _chat_agent(gw, prompt, agent_id="a1", cache_mode="exact", tools=tools)
+    assert res_tools.cache_result == CACHE_MISS
+    # different response_format
+    res_fmt = _chat_agent(gw, prompt, agent_id="a1", cache_mode="exact",
+                         response_format={"type": "json_object"})
+    assert res_fmt.cache_result == CACHE_MISS
+    # different decoding params
+    res_temp = _chat_agent(gw, prompt, agent_id="a1", cache_mode="exact", temperature=0.5)
+    assert res_temp.cache_result == CACHE_MISS
+    res_seed = _chat_agent(gw, prompt, agent_id="a1", cache_mode="exact", seed=7)
+    assert res_seed.cache_result == CACHE_MISS
+
+
+def test_semantic_cache_isolation_by_agent(tmp_path):
+    gw, _ = _gateway(tmp_path)
+    first = _chat_agent(gw, "What is the capital of France?", agent_id="a1",
+                        cache_mode="semantic")
+    assert first.cache_result == CACHE_MISS
+    # near-duplicate for another agent must not semantic-hit
+    other = _chat_agent(gw, "What is the capital of France", agent_id="a2",
+                        cache_mode="semantic")
+    assert other.cache_result == CACHE_MISS
+    # same agent still semantic-hits
+    same = _chat_agent(gw, "What is the capital of France", agent_id="a1",
+                       cache_mode="semantic")
+    assert same.cache_result == CACHE_SEMANTIC_HIT
+
+
+def test_namespace_isolates_cache(tmp_path):
+    cfg1 = AegisConfig(db_path=os.path.join(tmp_path, "t1.sqlite"), namespace="ns1")
+    cfg2 = AegisConfig(db_path=os.path.join(tmp_path, "t2.sqlite"), namespace="ns2")
+    gw1 = Gateway(cfg1, TraceStore(cfg1.db_path))
+    gw2 = Gateway(cfg2, TraceStore(cfg2.db_path))
+    prompt = "What is the capital of France?"
+    assert _chat_agent(gw1, prompt, agent_id="a1", cache_mode="exact").cache_result == CACHE_MISS
+    assert _chat_agent(gw2, prompt, agent_id="a1", cache_mode="exact").cache_result == CACHE_MISS
+
+
 def test_miss_calls_provider_and_records(tmp_path):
     gw, store = _gateway(tmp_path)
     res = _chat(gw, "hello world", cache_mode="exact")
@@ -57,7 +130,9 @@ def test_second_identical_call_is_exact_hit_cost_zero(tmp_path):
     assert second.response.cost == 0.0
     assert second.response.tokens_in == 0 and second.response.tokens_out == 0
     assert second.response.text == first.response.text  # correct served text
-    assert second.route_chosen == ROUTE_LARGE
+    # Route attribution reflects the route that originally served the miss.
+    assert second.route_chosen == first.route_chosen
+    assert second.origin_route == first.route_chosen
 
 
 # --------------------------------------------------------------- semantic
@@ -96,40 +171,47 @@ class _RaisingProvider:
         raise RuntimeError("provider is down")
 
 
-def test_fail_open_never_raises(tmp_path):
+def _break_router(gw):
+    def _boom(_request):
+        raise RuntimeError("internal router bug")
+    gw.router.route = _boom
+
+
+def _fail_open_gateway(tmp_path, provider=None):
+    cfg = AegisConfig(db_path=os.path.join(tmp_path, "t.sqlite"))
+    store = TraceStore(cfg.db_path)
+    gw = Gateway(cfg, store, provider=provider)
+    _break_router(gw)
+    return gw, store
+
+
+def test_upstream_provider_failure_is_fail_loud(tmp_path):
     cfg = AegisConfig(db_path=os.path.join(tmp_path, "t.sqlite"))
     store = TraceStore(cfg.db_path)
     gw = Gateway(cfg, store, provider=_RaisingProvider())
+    with pytest.raises(ProviderError) as excinfo:
+        _chat(gw, "anything", cache_mode="exact")
+    assert excinfo.value.status_code in (502, 503)
+    assert gw.metrics()["fail_open_count"] == 0
+
+
+def test_fail_open_on_internal_error_serves_direct_provider_result(tmp_path):
+    gw, store = _fail_open_gateway(tmp_path)
     res = _chat(gw, "anything", cache_mode="exact")
-    assert res.fail_open is True
     assert isinstance(res, ChatResult)
+    assert res.fail_open is True
+    assert res.response.text  # direct provider result served
     # still records a span + decision flagged fail-open
     dec = store.decision_for(res.span_id)
     assert dec is not None and dec.fail_open is True
     assert gw.metrics()["fail_open_count"] == 1
 
 
-class _PartiallyRaisingProvider:
-    """Raises on the internal path but the direct fail-open call succeeds."""
-
-    def __init__(self):
-        self.calls = 0
-
-    def complete(self, request):
-        self.calls += 1
-        if self.calls == 1:
-            raise RuntimeError("transient internal error")
-        return ChatResponse(text="recovered", model=request.model, tokens_in=1,
-                            tokens_out=1, cost=0.001)
-
-
-def test_fail_open_serves_direct_provider_result(tmp_path):
-    cfg = AegisConfig(db_path=os.path.join(tmp_path, "t.sqlite"))
-    store = TraceStore(cfg.db_path)
-    gw = Gateway(cfg, store, provider=_PartiallyRaisingProvider())
-    res = _chat(gw, "anything", cache_mode="exact")
-    assert res.fail_open is True
-    assert res.response.text == "recovered"
+def test_fail_open_direct_provider_failure_raises_provider_error(tmp_path):
+    gw, _ = _fail_open_gateway(tmp_path, provider=_RaisingProvider())
+    with pytest.raises(ProviderError) as excinfo:
+        _chat(gw, "anything", cache_mode="exact")
+    assert excinfo.value.status_code in (502, 503)
 
 
 # --------------------------------------------------------------- metrics
@@ -168,9 +250,7 @@ def test_metrics_derived_rates(tmp_path):
 
 
 def test_fail_open_rate_and_warning_log(tmp_path, caplog):
-    cfg = AegisConfig(db_path=os.path.join(tmp_path, "t.sqlite"))
-    store = TraceStore(cfg.db_path)
-    gw = Gateway(cfg, store, provider=_RaisingProvider())
+    gw, _ = _fail_open_gateway(tmp_path)
     _chat(gw, "boom", cache_mode="exact")             # 1 request, all fail open
     with caplog.at_level("WARNING", logger="aegis.gateway"):
         m = gw.metrics()
@@ -180,12 +260,10 @@ def test_fail_open_rate_and_warning_log(tmp_path, caplog):
 
 
 def test_fail_open_logs_warning_with_traceback(tmp_path, caplog):
-    cfg = AegisConfig(db_path=os.path.join(tmp_path, "t.sqlite"))
-    store = TraceStore(cfg.db_path)
-    gw = Gateway(cfg, store, provider=_RaisingProvider())
+    gw, _ = _fail_open_gateway(tmp_path)
     with caplog.at_level("WARNING", logger="aegis.gateway"):
         _chat(gw, "boom", cache_mode="exact")
-    # both the outer chat except and inner _fail_open branch log with exc_info
+    # outer chat internal-error branch logs with exc_info
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert warnings
     assert any(r.exc_info is not None for r in warnings)

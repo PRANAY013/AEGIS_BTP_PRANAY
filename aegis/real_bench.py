@@ -29,9 +29,10 @@ import argparse
 import dataclasses
 import json
 import os
+import sys
 
 from .config import AegisConfig
-from .datasets import TIER_REAL, corpus_stats, llm_prompts, load_trace_corpus
+from .datasets import TIER_REAL, corpus_stats, llm_items, load_trace_corpus
 from .eval_plane_a import (
     harness_regression,
     replay_decision_layer,
@@ -43,6 +44,7 @@ from .metrics import compute_kpis
 from . import miner
 from .mock_agent import MockAgent, run_workload
 from .policy import PolicyEngine, load_policies
+from .providers import ChatRequest, get_provider
 from .report import render_report
 from .schema import ROUTE_LARGE
 from .store import TraceStore
@@ -59,7 +61,8 @@ class _LargeOnlyRouter:
         return ROUTE_LARGE, 1.0
 
 
-def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real") -> dict:
+def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
+                     oracle=None) -> dict:
     """Run one scenario list end-to-end and return the KPI bundle.
 
     Pipeline (identical to the synthetic bench, only the corpus differs):
@@ -71,7 +74,9 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real") -> di
     Writes ``<label>_kpis.json`` and ``<label>_report.html`` into ``out_dir``
     and returns the bundle. Works offline on the MockProvider and, when the
     config selects ``provider="local"`` + ``embedder="st"``, against a real
-    local model with real embeddings — no code change required.
+    local model with real embeddings — a real provider MUST supply an explicit
+    :class:`~aegis.eval_plane_b.TaskOracle` (quality grading never silently
+    falls back to mock markers).
     """
     os.makedirs(out_dir, exist_ok=True)
     stats = corpus_stats(scenarios)
@@ -113,7 +118,9 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real") -> di
     # --- eval: Plane-A replay (free) + safety invariants + Plane-B quality ---
     plane_a = replay_decision_layer(base_store, cfg)
     safety = safety_invariants(treat_store)
-    quality = quality_eval(llm_prompts(scenarios), cfg)
+    # Pass full multi-turn message items (not isolated prompt strings) so the
+    # quality models see the same context as the gateway workload.
+    quality = quality_eval(llm_items(scenarios), cfg, oracle=oracle)
 
     gw_metrics = dict(gw_treat.metrics())
     # false_hit is None on purpose: real traces carry no same-answer labels, so a
@@ -168,6 +175,22 @@ def _v(headline: dict, key: str):
     return x.get("value") if isinstance(x, dict) else x
 
 
+def _preflight_provider(config) -> None:
+    """Fail loudly if the configured real provider/model is unreachable."""
+    provider = get_provider(config)
+    try:
+        req = ChatRequest(
+            model=config.large_model,
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=1,
+        )
+        provider.complete(req)
+    finally:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            close()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis.real_bench",
@@ -183,6 +206,9 @@ def main(argv=None) -> int:
     parser.add_argument("--embedder", default=None,
                         help="override config embedder (e.g. 'st' for real embeddings)")
     parser.add_argument("--seed", type=int, default=None, help="override config seed")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail non-zero if the real model provider is unreachable "
+                             "(never fall back to mock)")
     args = parser.parse_args(argv)
 
     cfg = AegisConfig.load(args.config)
@@ -195,6 +221,18 @@ def main(argv=None) -> int:
         overrides["seed"] = args.seed
     if overrides:
         cfg = dataclasses.replace(cfg, **overrides)
+
+    if args.strict:
+        if cfg.provider == "mock":
+            print("[real_bench] --strict requires a real provider (got 'mock'); "
+                  "refusing to run offline mock", file=sys.stderr)
+            return 2
+        try:
+            _preflight_provider(cfg)
+        except Exception as exc:
+            print(f"[real_bench] --strict: provider {cfg.provider!r} is unreachable: "
+                  f"{exc}", file=sys.stderr)
+            return 2
 
     scenarios = load_trace_corpus(args.traces)
     if not scenarios:
@@ -209,7 +247,11 @@ def main(argv=None) -> int:
           f"(offline default: mock + hashing)")
     print(f"[real_bench] running Tier B-real pipeline -> {args.out}")
 
-    bundle = run_corpus_bench(scenarios, cfg, args.out)
+    try:
+        bundle = run_corpus_bench(scenarios, cfg, args.out)
+    except RuntimeError as exc:
+        print(f"[real_bench] error: {exc}", file=sys.stderr)
+        return 1
 
     headline = bundle["kpis"].get("headline", {})
     corpus = bundle["corpus"]

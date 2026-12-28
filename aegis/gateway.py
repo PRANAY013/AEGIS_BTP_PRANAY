@@ -20,6 +20,7 @@ FastAPI and is never required by the core tests.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from dataclasses import dataclass
@@ -28,9 +29,15 @@ from typing import Any, Optional
 from .ann import get_index
 from .cache import ExactCache, HeuristicVerifier, SemanticCache
 from .embeddings import get_embedder
-from .normalize import exact_key, request_fingerprint, semantic_text
+from .normalize import cache_scope, exact_key, request_fingerprint, semantic_text
 from .policy import PolicyEngine
-from .providers import ChatRequest, ChatResponse, get_provider
+from .providers import (
+    ChatRequest,
+    ChatResponse,
+    ProviderError,
+    content_to_text,
+    get_provider,
+)
 from .router import get_router
 from .schema import (
     CACHE_EXACT_HIT,
@@ -64,6 +71,7 @@ class ChatResult:
     verifier_pass: Optional[bool]
     fail_open: bool
     policy_applied: Optional[str]   # comma-joined applied policy ids, or None
+    origin_route: Optional[str] = None  # route that originally produced a cache hit
 
 
 def _hit_copy(resp: ChatResponse, overhead_ms: float) -> ChatResponse:
@@ -76,7 +84,24 @@ def _hit_copy(resp: ChatResponse, overhead_ms: float) -> ChatResponse:
         cost=0.0,
         latency_ms=overhead_ms,
         finish_reason=resp.finish_reason,
+        tool_calls=list(resp.tool_calls),
+        raw_message=dict(resp.raw_message),
+        origin_route=resp.origin_route,
     )
+
+
+def _provider_error(exc: BaseException) -> ProviderError:
+    """Wrap an upstream provider exception with a 502 (bad gateway) / 503 status."""
+    if isinstance(exc, ProviderError):
+        return exc
+    name = type(exc).__name__.lower()
+    if any(k in name for k in ("timeout", "connect", "transport", "network")):
+        status = 503
+    elif isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        status = 503
+    else:
+        status = 502
+    return ProviderError(f"upstream provider failed: {exc}", status_code=status, cause=exc)
 
 
 class Gateway:
@@ -114,33 +139,56 @@ class Gateway:
     def chat(self, messages: list[dict], *, trace_id: str, session_id: str,
              agent_id: str, requested_model: str | None = None,
              parent_id: str | None = None, cache_mode: str | None = None,
-             tools: list[dict] | None = None) -> ChatResult:
+             tools: list[dict] | None = None,
+             tool_choice: Any = None,
+             temperature: float = 0.0, top_p: float = 1.0,
+             max_tokens: int = 512, stop: Optional[list[str]] = None,
+             response_format: Any = None, seed: Optional[int] = None) -> ChatResult:
         self._metrics["requests"] += 1
+        kwargs = dict(
+            trace_id=trace_id, session_id=session_id, agent_id=agent_id,
+            requested_model=requested_model, parent_id=parent_id,
+            cache_mode=cache_mode, tools=tools, tool_choice=tool_choice,
+            temperature=temperature, top_p=top_p, max_tokens=max_tokens,
+            stop=stop, response_format=response_format, seed=seed,
+        )
         try:
-            return self._chat_impl(
-                messages, trace_id=trace_id, session_id=session_id, agent_id=agent_id,
-                requested_model=requested_model, parent_id=parent_id,
-                cache_mode=cache_mode, tools=tools,
-            )
+            return self._chat_impl(messages, **kwargs)
+        except ProviderError:
+            # Upstream provider failures are fail-loud, never masked as success.
+            raise
         except Exception:
-            # Fail-open: AEGIS must never make the underlying call fail (§9.3).
+            # Fail-open: an INTERNAL AEGIS error falls through to a direct call.
             logger.warning(
                 "fail-open: internal error serving well-formed request "
                 "(trace_id=%s, agent_id=%s)", trace_id, agent_id, exc_info=True,
             )
-            return self._fail_open(
-                messages, trace_id=trace_id, session_id=session_id, agent_id=agent_id,
-                parent_id=parent_id, tools=tools,
-            )
+            return self._fail_open(messages, **kwargs)
+
+    def _call_provider(self, request: ChatRequest) -> ChatResponse:
+        try:
+            return self.provider.complete(request)
+        except Exception as exc:
+            raise _provider_error(exc) from exc
 
     def _chat_impl(self, messages, *, trace_id, session_id, agent_id,
-                   requested_model, parent_id, cache_mode, tools) -> ChatResult:
+                   requested_model, parent_id, cache_mode, tools, tool_choice,
+                   temperature, top_p, max_tokens, stop, response_format,
+                   seed) -> ChatResult:
         tools = tools or []
-        model = requested_model or self.config.large_model
-        req = ChatRequest(model=model, messages=messages, tools=tools)
+        namespace = getattr(self.config, "namespace", "default")
+        # Cache identity uses the REQUESTED model (or explicit "auto"), never the
+        # routed model, so tiny-model output cannot poison a large-model key.
+        req = ChatRequest(
+            model=requested_model or "auto", messages=messages, tools=tools,
+            tool_choice=tool_choice, temperature=temperature, top_p=top_p,
+            max_tokens=max_tokens, stop=stop, response_format=response_format,
+            seed=seed,
+        )
 
         # 1) keys + embedding, timing the embedding so hit latency is honest.
-        ekey = exact_key(req)
+        ekey = exact_key(req, namespace=namespace, agent_id=agent_id)
+        scope = cache_scope(req, namespace=namespace, agent_id=agent_id)
         fp = request_fingerprint(req)
         stext = semantic_text(req)
         t0 = time.perf_counter()
@@ -171,18 +219,20 @@ class Gateway:
                 overhead = (time.perf_counter() - t0) * 1000.0
                 served = _hit_copy(hit_resp, overhead)
                 cache_result = CACHE_EXACT_HIT
-                route = ROUTE_LARGE
+                route = hit_resp.origin_route or ROUTE_LARGE
                 self._metrics["exact_hits"] += 1
                 self._metrics["cost_saved"] += hit_resp.cost  # money avoided
             # 4) semantic cache (opt-in) — only if no exact hit and mode==semantic.
             elif mode == "semantic":
-                hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(stext, embedding)
+                hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(
+                    stext, embedding, scope=scope
+                )
                 similarity = sim
                 if hit:
                     overhead = (time.perf_counter() - t0) * 1000.0
                     served = _hit_copy(cresp, overhead)
                     cache_result = CACHE_SEMANTIC_HIT
-                    route = ROUTE_LARGE
+                    route = cresp.origin_route or ROUTE_LARGE
                     verifier_pass = True
                     self._metrics["semantic_hits"] += 1
                     self._metrics["cost_saved"] += cresp.cost
@@ -197,15 +247,21 @@ class Gateway:
             else:
                 route, _conf = self.router.route(req)
             call_model = self.config.small_model if route == ROUTE_SMALL else self.config.large_model
-            call_req = ChatRequest(model=call_model, messages=messages, tools=tools)
-            resp = self.provider.complete(call_req)
+            call_req = ChatRequest(
+                model=call_model, messages=messages, tools=tools,
+                tool_choice=tool_choice, temperature=temperature, top_p=top_p,
+                max_tokens=max_tokens, stop=stop, response_format=response_format,
+                seed=seed,
+            )
+            resp = self._call_provider(call_req)
+            resp = dataclasses.replace(resp, origin_route=route)
             served = resp
             cache_result = CACHE_MISS
             # Populate caches with the ORIGINAL response (real cost preserved for
-            # future savings accounting). Exact key is the incoming request's key
-            # so a byte-identical repeat is served regardless of down-routing.
+            # future savings accounting), stored under the request-scoped,
+            # agent/namespace/toolset/param-isolated key + origin route.
             self.exact_cache.put(ekey, resp)
-            self.semantic_cache.put(stext, embedding, resp)
+            self.semantic_cache.put(stext, embedding, resp, scope=scope)
             self._metrics["misses"] += 1
             self._metrics["small_routes" if route == ROUTE_SMALL else "large_routes"] += 1
 
@@ -220,31 +276,29 @@ class Gateway:
         return ChatResult(
             response=served, span_id=span_id, cache_result=cache_result,
             route_chosen=route, similarity=similarity, verifier_pass=verifier_pass,
-            fail_open=False, policy_applied=policy_applied,
+            fail_open=False, policy_applied=policy_applied, origin_route=route,
         )
 
     def _fail_open(self, messages, *, trace_id, session_id, agent_id, parent_id,
-                   tools) -> ChatResult:
+                   requested_model, cache_mode, tools, tool_choice, temperature,
+                   top_p, max_tokens, stop, response_format, seed) -> ChatResult:
         self._metrics["fail_open_count"] += 1
         self._metrics["misses"] += 1
         self._metrics["large_routes"] += 1
         tools = tools or []
         model = self.config.large_model
-        req = ChatRequest(model=model, messages=messages, tools=tools)
-        try:
-            served = self.provider.complete(req)
-        except Exception:
-            # Even the direct call failed; return a valid (degraded) result rather
-            # than raising, so AEGIS never turns an internal fault into a crash.
-            logger.warning(
-                "fail-open: direct provider call also failed "
-                "(trace_id=%s) — serving degraded empty result", trace_id,
-                exc_info=True,
-            )
-            served = ChatResponse(text="", model=model, finish_reason="error")
+        req = ChatRequest(
+            model=model, messages=messages, tools=tools, tool_choice=tool_choice,
+            temperature=temperature, top_p=top_p, max_tokens=max_tokens,
+            stop=stop, response_format=response_format, seed=seed,
+        )
+        # Direct fallback to the large model. If the upstream also fails, raise
+        # ProviderError (HTTP 502/503) instead of returning an empty 200.
+        served = self._call_provider(req)
         # Best-effort keys/embedding; guarded so recording can't re-raise.
         try:
-            ekey = exact_key(req)
+            namespace = getattr(self.config, "namespace", "default")
+            ekey = exact_key(req, namespace=namespace, agent_id=agent_id)
             fp = request_fingerprint(req)
             emb = self.embedder.embed(semantic_text(req))
         except Exception:
@@ -259,7 +313,7 @@ class Gateway:
         return ChatResult(
             response=served, span_id=span_id, cache_result=CACHE_MISS,
             route_chosen=ROUTE_LARGE, similarity=0.0, verifier_pass=None,
-            fail_open=True, policy_applied=None,
+            fail_open=True, policy_applied=None, origin_route=ROUTE_LARGE,
         )
 
     def _record(self, *, trace_id, parent_id, served, req, ekey, fp, embedding,
@@ -280,12 +334,15 @@ class Gateway:
             embedding=emb_list,
             request_params={
                 "model": served.model,
+                "requested_model": req.model,
+                "origin_route": route,
                 "temperature": req.temperature,
                 "top_p": req.top_p,
                 "max_tokens": req.max_tokens,
                 "stop": req.stop,
                 "response_format": req.response_format,
                 "seed": req.seed,
+                "tool_choice": req.tool_choice,
             },
             input=messages,
             output=served.text,
@@ -334,8 +391,8 @@ def _validate_messages(messages: Any) -> Optional[str]:
     """Return an error string if ``messages`` is not a well-formed chat body, else None.
 
     A well-formed body is a NON-EMPTY list of dicts, each with string ``role`` and
-    string ``content``. Anything else is caller error -> HTTP 400 (never a 500 and
-    never a fail-open 200, which would mask malformed input as a silent success).
+    ``content`` that is a string, None (assistant tool-call turns), or an OpenAI
+    content-parts list. Anything else is caller error -> HTTP 400.
     """
     if not isinstance(messages, list) or not messages:
         return "messages must be a non-empty list"
@@ -344,13 +401,29 @@ def _validate_messages(messages: Any) -> Optional[str]:
             return f"messages[{i}] must be an object"
         if not isinstance(m.get("role"), str):
             return f"messages[{i}].role must be a string"
-        if not isinstance(m.get("content"), str):
-            return f"messages[{i}].content must be a string"
+        if "content" not in m:
+            return f"messages[{i}].content is required"
+        content = m.get("content")
+        if content is not None and not isinstance(content, (str, list)):
+            return f"messages[{i}].content must be a string, null, or content-parts list"
+        if isinstance(content, list):
+            for j, part in enumerate(content):
+                if not isinstance(part, (str, dict)):
+                    return f"messages[{i}].content[{j}] must be a string or object"
+        if "tool_calls" in m and m["tool_calls"] is not None and not isinstance(m["tool_calls"], list):
+            return f"messages[{i}].tool_calls must be a list"
     return None
 
 
 def _content_chars(messages: list) -> int:
-    return sum(len(m.get("content", "")) for m in messages if isinstance(m, dict))
+    total = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        total += len(content_to_text(m.get("content")))
+        if m.get("tool_calls"):
+            total += len(str(m["tool_calls"]))
+    return total
 
 
 def build_app(gateway: "Gateway"):
@@ -405,25 +478,42 @@ def build_app(gateway: "Gateway"):
             "POST /v1/chat/completions agent_id=%s messages=%d model=%s",
             agent_id, len(messages), model,
         )
-        # gateway.chat is fail-open internally: it only fails open on internal
-        # faults of an otherwise well-formed request, never to mask bad input.
-        result = gateway.chat(
-            messages,
-            trace_id=body.get("trace_id") or _new_id("tr_"),
-            session_id=body.get("session_id") or _new_id("se_"),
-            agent_id=agent_id,
-            requested_model=model,
-            cache_mode=body.get("cache_mode"),
-            tools=body.get("tools"),
-        )
+        try:
+            # Internal AEGIS faults fail open internally; upstream provider
+            # failures raise ProviderError -> HTTP 502/503 (never an empty 200).
+            result = gateway.chat(
+                messages,
+                trace_id=body.get("trace_id") or _new_id("tr_"),
+                session_id=body.get("session_id") or _new_id("se_"),
+                agent_id=agent_id,
+                requested_model=model,
+                cache_mode=body.get("cache_mode"),
+                tools=body.get("tools"),
+                tool_choice=body.get("tool_choice"),
+                temperature=body.get("temperature", 0.0),
+                top_p=body.get("top_p", 1.0),
+                max_tokens=body.get("max_tokens", 512),
+                stop=body.get("stop"),
+                response_format=body.get("response_format"),
+                seed=body.get("seed"),
+            )
+        except ProviderError as exc:
+            logger.warning("POST /v1/chat/completions upstream failure: %s", exc)
+            return _err(exc.status_code, str(exc))
         r = result.response
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": r.text if r.text else (None if r.tool_calls else ""),
+        }
+        if r.tool_calls:
+            message["tool_calls"] = r.tool_calls
         return {
             "id": result.span_id,
             "object": "chat.completion",
             "model": r.model,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": r.text},
+                "message": message,
                 "finish_reason": r.finish_reason,
             }],
             "usage": {
@@ -479,16 +569,19 @@ def build_app(gateway: "Gateway"):
 
     @app.post("/admin/policies")
     async def set_policies(body: Any = Body(...), authorization: str = Header(default="")):
-        # --- auth: require a bearer token IF one is configured in the env ---
+        # --- auth: fail-closed unless a token matches or local dev explicitly opts in ---
         expected = os.environ.get("AEGIS_ADMIN_TOKEN")
         if expected:
             if authorization != f"Bearer {expected}":
                 logger.info("POST /admin/policies rejected (401): bad/absent token")
                 return _err(401, "unauthorized")
+        elif not bool(getattr(gateway.config, "allow_insecure_local_admin", False)):
+            logger.info("POST /admin/policies rejected (401): AEGIS_ADMIN_TOKEN not set")
+            return _err(401, "unauthorized: AEGIS_ADMIN_TOKEN not configured")
         else:
             logger.warning(
                 "POST /admin/policies accepted with NO AEGIS_ADMIN_TOKEN set "
-                "(admin endpoint is unauthenticated)"
+                "(allow_insecure_local_admin=True)"
             )
         # --- validation: payload must be a list of Policy-parseable dicts ---
         if isinstance(body, list):

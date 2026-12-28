@@ -11,11 +11,12 @@ enabling honest Plane-B quality evaluation (DESIGN.md §7 M4).
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 # price per 1k tokens (input, output) — plausible 10x small/large split
 PRICING: dict[str, tuple[float, float]] = {
@@ -36,11 +37,12 @@ class ChatRequest:
     model: str
     messages: list[dict]
     tools: list[dict] = field(default_factory=list)
+    tool_choice: Optional[Any] = None
     temperature: float = 0.0
     top_p: float = 1.0
     max_tokens: int = 512
     stop: Optional[list[str]] = None
-    response_format: Optional[str] = None
+    response_format: Optional[Any] = None
     seed: Optional[int] = None
 
 
@@ -53,16 +55,52 @@ class ChatResponse:
     cost: float = 0.0
     latency_ms: float = 0.0
     finish_reason: str = "stop"
+    tool_calls: list[dict] = field(default_factory=list)
+    raw_message: dict = field(default_factory=dict)
+    origin_route: Optional[str] = None
+
+
+class ProviderError(Exception):
+    """An upstream provider failure (fail-loud, never masked as empty success)."""
+
+    def __init__(self, message: str, *, status_code: int = 502, cause: Optional[BaseException] = None):
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.cause = cause
 
 
 class LLMProvider(Protocol):
     def complete(self, request: ChatRequest) -> ChatResponse: ...
 
 
+def content_to_text(value: Any) -> str:
+    """Plain-text view of an OpenAI message content field.
+
+    Accepts a string, None (assistant tool-call turns), or a content-parts list
+    such as ``[{"type": "text", "text": "..."}]``.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for part in value:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "\n".join(parts)
+    return ""
+
+
 def _prompt_text(request: ChatRequest) -> str:
-    return "\n".join(
-        f"{m.get('role','')}: {m.get('content','')}" for m in (request.messages or [])
-    )
+    lines: list[str] = []
+    for m in request.messages or []:
+        role = m.get("role", "") if isinstance(m, dict) else ""
+        text = content_to_text(m.get("content")) if isinstance(m, dict) else ""
+        if not text and isinstance(m, dict) and m.get("tool_calls"):
+            text = json.dumps(m["tool_calls"], sort_keys=True, separators=(",", ":"))
+        lines.append(f"{role}: {text}")
+    return "\n".join(lines)
 
 
 def _sha(s: str) -> str:
@@ -153,24 +191,45 @@ class OpenAICompatibleProvider:
 
     def complete(self, request: ChatRequest) -> ChatResponse:
         t0 = time.time()
-        payload = {
+        payload: dict[str, Any] = {
             "model": request.model,
             "messages": request.messages,
             "temperature": request.temperature,
             "top_p": request.top_p,
             "max_tokens": request.max_tokens,
         }
+        # Forward optional OpenAI-compatible fields only when set; never silently drop.
+        if request.tools:
+            payload["tools"] = request.tools
+        if request.tool_choice is not None:
+            payload["tool_choice"] = request.tool_choice
+        if request.stop is not None:
+            payload["stop"] = request.stop
+        if request.response_format is not None:
+            payload["response_format"] = request.response_format
+        if request.seed is not None:
+            payload["seed"] = request.seed
         r = self._client.post("/chat/completions", json=payload)
         r.raise_for_status()
         data = r.json()
-        text = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        message = choice.get("message") or {}
+        text = content_to_text(message.get("content"))
+        tool_calls = message.get("tool_calls") or []
         usage = data.get("usage", {})
+        token_text = text or json.dumps(tool_calls, sort_keys=True, separators=(",", ":"))
         tin = int(usage.get("prompt_tokens", _est_tokens(_prompt_text(request))))
-        tout = int(usage.get("completion_tokens", _est_tokens(text)))
+        tout = int(usage.get("completion_tokens", _est_tokens(token_text)))
         return ChatResponse(
-            text=text, model=request.model, tokens_in=tin, tokens_out=tout,
+            text=text,
+            model=data.get("model") or request.model,
+            tokens_in=tin,
+            tokens_out=tout,
             cost=self._price(request.model, tin, tout),
             latency_ms=(time.time() - t0) * 1000.0,
+            finish_reason=choice.get("finish_reason") or "stop",
+            tool_calls=list(tool_calls),
+            raw_message=dict(message),
         )
 
     def close(self) -> None:
@@ -215,6 +274,15 @@ def get_provider(config) -> LLMProvider:
     if kind in ("local", "ollama"):
         base = os.environ.get("AEGIS_LOCAL_BASE_URL") or getattr(config, "local_base_url", "http://localhost:11434/v1")
         return LocalLLMProvider(base_url=base)
-    base = os.environ.get("AEGIS_BASE_URL") or getattr(config, "provider_base_url", "")
-    key = os.environ.get("AEGIS_API_KEY", "")
-    return OpenAICompatibleProvider(base_url=base, api_key=key)
+    if kind in ("openai", "anthropic", "azure"):
+        base = os.environ.get("AEGIS_BASE_URL") or getattr(config, "provider_base_url", "")
+        if not base:
+            raise ValueError(
+                f"provider {kind!r} requires AEGIS_BASE_URL or config.provider_base_url"
+            )
+        key = os.environ.get("AEGIS_API_KEY", "")
+        return OpenAICompatibleProvider(base_url=base, api_key=key)
+    raise ValueError(
+        f"unknown provider {kind!r}: supported values are "
+        "'mock', 'local'/'ollama', 'openai', 'anthropic', 'azure'"
+    )

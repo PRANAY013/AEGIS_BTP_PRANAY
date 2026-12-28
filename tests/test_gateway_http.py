@@ -20,10 +20,13 @@ fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 
-def _client(tmp_path, *, max_request_chars=None, provider=None):
+def _client(tmp_path, *, max_request_chars=None, provider=None,
+            allow_insecure_local_admin=False):
     cfg = AegisConfig(db_path=os.path.join(tmp_path, "t.sqlite"))
     if max_request_chars is not None:
         cfg.max_request_chars = max_request_chars
+    if allow_insecure_local_admin:
+        cfg.allow_insecure_local_admin = True
     gw = Gateway(cfg, TraceStore(cfg.db_path), provider=provider)
     return TestClient(build_app(gw)), gw
 
@@ -62,6 +65,8 @@ def test_model_optional_defaults_to_large(tmp_path):
     {"messages": [{"content": "hi"}]},                    # missing role
     {"messages": [{"role": 1, "content": "hi"}]},         # non-string role
     {"messages": [{"role": "user", "content": 5}]},       # non-string content
+    {"messages": [{"role": "user", "content": [123]}]},   # bad content part
+    {"messages": [{"role": "assistant", "content": None, "tool_calls": "bad"}]},
 ])
 def test_malformed_input_returns_400_not_500_or_200(tmp_path, body):
     c, gw = _client(tmp_path)
@@ -70,6 +75,72 @@ def test_malformed_input_returns_400_not_500_or_200(tmp_path, body):
     assert "error" in r.json()
     # crucially: the gateway was NEVER invoked (no fail-open masking bad input)
     assert gw.metrics()["requests"] == 0
+
+
+def test_content_parts_and_null_tool_call_content_accepted(tmp_path):
+    c, _ = _client(tmp_path)
+    body = {"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "what is the weather?"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "weather", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        {"role": "user", "content": "thanks"},
+    ]}
+    r = c.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200, r.text
+
+
+def test_decoding_params_tools_and_tool_calls_roundtrip(tmp_path):
+    class _RecordingProvider:
+        def __init__(self):
+            self.requests = []
+
+        def complete(self, request):
+            self.requests.append(request)
+            return ChatResponse(
+                text="",
+                model=request.model,
+                tool_calls=[{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"},
+                }],
+                finish_reason="tool_calls",
+            )
+
+    provider = _RecordingProvider()
+    c, _ = _client(tmp_path, provider=provider)
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    body = {
+        "messages": [{"role": "user", "content": "find x"}],
+        "tools": tools,
+        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "max_tokens": 123,
+        "stop": ["END"],
+        "response_format": {"type": "json_object"},
+        "seed": 7,
+    }
+    r = c.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200, r.text
+    choice = r.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] is None
+    assert choice["message"]["tool_calls"] == [{
+        "id": "call_1", "type": "function",
+        "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"},
+    }]
+    sent = provider.requests[0]
+    assert sent.tools == tools
+    assert sent.tool_choice == body["tool_choice"]
+    assert sent.temperature == 0.2
+    assert sent.top_p == 0.9
+    assert sent.max_tokens == 123
+    assert sent.stop == ["END"]
+    assert sent.response_format == {"type": "json_object"}
+    assert sent.seed == 7
 
 
 def test_stream_true_is_rejected(tmp_path):
@@ -99,10 +170,19 @@ class _RaisingProvider:
         raise RuntimeError("provider down")
 
 
-def test_wellformed_request_still_fails_open_to_200(tmp_path):
-    # A WELL-FORMED request whose provider fails internally must still 200
-    # (fail-open), proving fail-open is preserved for internal faults only.
+def test_upstream_provider_failure_returns_502_or_503(tmp_path):
+    # Upstream failure is fail-loud: never masked as a 200 with empty content.
     c, gw = _client(tmp_path, provider=_RaisingProvider())
+    r = c.post("/v1/chat/completions", json=_valid_body("anything"))
+    assert r.status_code in (502, 503)
+    assert "error" in r.json()
+
+
+def test_internal_aegis_fault_fails_open_to_200(tmp_path):
+    c, gw = _client(tmp_path)
+    def _boom(_request):
+        raise RuntimeError("internal router bug")
+    gw.router.route = _boom
     r = c.post("/v1/chat/completions", json=_valid_body("anything"))
     assert r.status_code == 200
     assert r.json()["aegis"]["fail_open"] is True
@@ -155,9 +235,18 @@ def test_get_policies_is_open(tmp_path):
     assert "enforce" in r.json() and "policies" in r.json()
 
 
-def test_post_policies_open_when_no_token(tmp_path, monkeypatch):
+def test_post_policies_fails_closed_without_token(tmp_path, monkeypatch):
     monkeypatch.delenv("AEGIS_ADMIN_TOKEN", raising=False)
     c, gw = _client(tmp_path)
+    before = len(gw.policy_engine.policies)
+    r = c.post("/admin/policies", json=[_POLICY])
+    assert r.status_code == 401
+    assert len(gw.policy_engine.policies) == before
+
+
+def test_post_policies_open_when_local_opt_in(tmp_path, monkeypatch):
+    monkeypatch.delenv("AEGIS_ADMIN_TOKEN", raising=False)
+    c, gw = _client(tmp_path, allow_insecure_local_admin=True)
     r = c.post("/admin/policies", json=[_POLICY])
     assert r.status_code == 200
     assert r.json() == {"ok": True, "count": 1}
@@ -166,7 +255,7 @@ def test_post_policies_open_when_no_token(tmp_path, monkeypatch):
 
 def test_post_policies_accepts_wrapped_dict(tmp_path, monkeypatch):
     monkeypatch.delenv("AEGIS_ADMIN_TOKEN", raising=False)
-    c, gw = _client(tmp_path)
+    c, gw = _client(tmp_path, allow_insecure_local_admin=True)
     r = c.post("/admin/policies", json={"policies": [_POLICY]})
     assert r.status_code == 200
     assert len(gw.policy_engine.policies) == 1
@@ -174,7 +263,7 @@ def test_post_policies_accepts_wrapped_dict(tmp_path, monkeypatch):
 
 def test_post_policies_invalid_payload_returns_400(tmp_path, monkeypatch):
     monkeypatch.delenv("AEGIS_ADMIN_TOKEN", raising=False)
-    c, _ = _client(tmp_path)
+    c, _ = _client(tmp_path, allow_insecure_local_admin=True)
     # missing required fields for Policy.from_dict -> 400, never 500
     r = c.post("/admin/policies", json=[{"scope": "only"}])
     assert r.status_code == 400
@@ -183,7 +272,7 @@ def test_post_policies_invalid_payload_returns_400(tmp_path, monkeypatch):
 
 def test_post_policies_non_object_items_returns_400(tmp_path, monkeypatch):
     monkeypatch.delenv("AEGIS_ADMIN_TOKEN", raising=False)
-    c, _ = _client(tmp_path)
+    c, _ = _client(tmp_path, allow_insecure_local_admin=True)
     r = c.post("/admin/policies", json=[1, 2, 3])
     assert r.status_code == 400
 

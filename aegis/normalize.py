@@ -18,6 +18,8 @@ import hashlib
 import json
 from typing import Any
 
+from .providers import content_to_text
+
 
 def _stable_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -35,20 +37,28 @@ _PARAM_KEYS = (
     "stop",
     "response_format",
     "seed",
+    "tool_choice",
 )
+
+
+def _getter(request: Any):
+    if isinstance(request, dict):
+        return request.get
+    return lambda k, default=None: getattr(request, k, default)
+
+
+def toolset_fingerprint(tools: Any) -> str:
+    """Stable fingerprint of the tool schema (part of every cache identity)."""
+    return _hash(_stable_json(tools or []))[:32]
 
 
 def _request_view(request: Any, include_model: bool, include_seed: bool) -> dict:
     """Build a canonical dict view of a ChatRequest-like object or dict."""
-    if isinstance(request, dict):
-        get = request.get
-    else:  # dataclass / object
-        def get(k, default=None):
-            return getattr(request, k, default)
-
+    get = _getter(request)
     view: dict[str, Any] = {
         "messages": get("messages", []) or [],
         "tools": get("tools", []) or [],
+        "toolset_fingerprint": toolset_fingerprint(get("tools", []) or []),
     }
     for k in _PARAM_KEYS:
         if k == "seed" and not include_seed:
@@ -59,9 +69,31 @@ def _request_view(request: Any, include_model: bool, include_seed: bool) -> dict
     return view
 
 
-def exact_key(request: Any) -> str:
-    """Hash of the full normalized request incl. requested model (safe exact key)."""
-    return _hash(_stable_json(_request_view(request, include_model=True, include_seed=True)))
+def exact_key(request: Any, *, namespace: str = "", agent_id: str = "") -> str:
+    """Hash of the full normalized request + isolation scope (safe exact key)."""
+    view = _request_view(request, include_model=True, include_seed=True)
+    view["namespace"] = namespace
+    view["agent_id"] = agent_id
+    return _hash(_stable_json(view))
+
+
+def cache_scope(request: Any, *, namespace: str = "", agent_id: str = "") -> str:
+    """Isolation key for semantic cache entries.
+
+    Includes namespace, agent identity, toolset fingerprint, requested model
+    (or the gateway's explicit ``"auto"`` sentinel), response format, and every
+    decoding parameter -- never just the embedded text.
+    """
+    get = _getter(request)
+    scope = {
+        "namespace": namespace,
+        "agent_id": agent_id,
+        "toolset_fingerprint": toolset_fingerprint(get("tools", []) or []),
+        "model": get("model", None),
+    }
+    for k in _PARAM_KEYS:
+        scope[k] = get(k, None)
+    return _hash(_stable_json(scope))
 
 
 def request_fingerprint(request: Any) -> str:
@@ -77,8 +109,14 @@ def semantic_text(request: Any) -> str:
         messages = getattr(request, "messages", []) or []
     parts: list[str] = []
     for m in messages:
-        role = m.get("role", "") if isinstance(m, dict) else getattr(m, "role", "")
-        content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+        if isinstance(m, dict):
+            role = m.get("role", "")
+            content = content_to_text(m.get("content"))
+            if not content and m.get("tool_calls"):
+                content = _stable_json(m["tool_calls"])
+        else:
+            role = getattr(m, "role", "")
+            content = content_to_text(getattr(m, "content", ""))
         if content:
             parts.append(f"{role}: {content}")
     return "\n".join(parts).strip()

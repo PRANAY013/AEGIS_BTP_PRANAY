@@ -22,7 +22,7 @@ from .embeddings import get_embedder
 from .eval_plane_a import harness_regression, replay_decision_layer, safety_invariants
 from .eval_plane_b import false_hit_eval, quality_eval
 from .gateway import Gateway
-from .judge import DistilledJudge, quality_label_from_answer, three_way_eval
+from .judge import DistilledJudge, three_way_eval
 from .metrics import compute_kpis
 from . import miner
 from .mock_agent import MockAgent, run_workload
@@ -55,44 +55,88 @@ def _prompts_from_scenarios(scenarios) -> list[str]:
     return prompts
 
 
-def _judge_eval(config, prompts, seed=42, gold_map=None):
+def _prompt_groups_from_scenarios(scenarios) -> list[str]:
+    """Group key per llm prompt (intent/duplication group when available)."""
+    groups: list[str] = []
+    for sc in scenarios:
+        dg = sc.labels.get("dup_group") if isinstance(getattr(sc, "labels", None), dict) else None
+        for step in sc.steps:
+            if step.get("type") == "llm" and step.get("prompt"):
+                groups.append(f"group:{dg}" if dg is not None else f"prompt:{step['prompt']}")
+    return groups
+
+
+def _grouped_split(groups: list, seed: int = 42) -> tuple[list[int], list[int]]:
+    """Deterministic dev/test split by GROUP, never splitting a group across sides."""
+    import random
+
+    order = list(dict.fromkeys(groups))
+    rng = random.Random(seed)
+    rng.shuffle(order)
+    n = len(order)
+    if n <= 1:
+        return list(range(len(groups))), []
+    cut = max(1, min(n - 1, int(round(0.6 * n))))
+    dev_groups = set(order[:cut])
+    dev = [i for i, g in enumerate(groups) if g in dev_groups]
+    test = [i for i, g in enumerate(groups) if g not in dev_groups]
+    return dev, test
+
+
+def _judge_eval(config, prompts, seed=42, gold_map=None, groups=None):
     """Distil a local judge from a noisy 'LLM-judge' teacher; score vs GOLD.
 
     Builds a labelled (answer -> good?) dataset from the provider, splits
-    dev/test, trains the student on the TEACHER's (noisy) labels, and reports the
-    three-way kappas. Headline is student-vs-gold, per DESIGN.md §11.5. Gold is
-    the exact mock oracle by default, or human labels if `gold_map` is provided.
+    dev/test BY PROMPT GROUP (no identical prompt/intent leaks across sides),
+    trains the student on the TEACHER's (noisy) labels, and reports the
+    three-way kappas. Gold is the exact mock oracle by default, or human labels
+    if `gold_map` is provided. Non-mock providers must supply real gold labels.
     """
     import random
 
     from .gold import gold_label
 
+    provider_kind = getattr(config, "provider", "mock")
+    if provider_kind != "mock" and gold_map is None:
+        raise RuntimeError(
+            f"_judge_eval requires explicit gold labels for provider {provider_kind!r}; "
+            "refusing mock ::DEGRADED grading"
+        )
+
     rng = random.Random(seed)
     provider = get_provider(config)
     embedder = get_embedder(config)
     small, large = config.small_model, config.large_model
+    base_groups = list(groups) if groups is not None else [f"prompt:{p}" for p in prompts]
+    if len(base_groups) != len(prompts):
+        raise ValueError("groups must align with prompts")
 
     texts: list[str] = []
     gold: list[int] = []
-    for p in prompts:
+    row_groups: list = []
+    for p, grp in zip(prompts, base_groups):
         for model in (small, large):
             ans = provider.complete(ChatRequest(model=model, messages=[{"role": "user", "content": p}])).text
             texts.append(ans)
-            gold.append(gold_label(ans, gold_map))
+            if gold_map is not None and ans in gold_map:
+                label = int(gold_map[ans])
+            else:
+                if provider_kind != "mock":
+                    raise ValueError(
+                        f"gold map is missing label for answer {ans!r} on provider {provider_kind!r}"
+                    )
+                label = gold_label(ans, gold_map)
+            gold.append(label)
+            row_groups.append(grp)
     if len(set(gold)) < 2:  # need both classes to train/evaluate meaningfully
         return None
 
     # noisy teacher = gold with ~12% label flips (simulates an imperfect LLM judge)
     teacher = [g if rng.random() > 0.12 else 1 - g for g in gold]
 
-    idx = list(range(len(texts)))
-    rng.shuffle(idx)
-    cut = max(1, int(0.6 * len(idx)))
-    dev, test = idx[:cut], idx[cut:]
+    dev, test = _grouped_split(row_groups, seed=seed)
 
-    # Small-n guard: a tiny/degenerate TEST split yields a meaningless kappa
-    # (e.g. kappa == -1.0 at n == 2). Only report the judge when the TEST split
-    # has BOTH classes AND enough samples; otherwise it simply doesn't appear.
+    # Small-n guard: a tiny/degenerate TEST split yields a meaningless kappa.
     if len(test) < 20 or len({gold[i] for i in test}) < 2:
         return None
 
@@ -104,7 +148,12 @@ def _judge_eval(config, prompts, seed=42, gold_map=None):
     gold_test = [gold[i] for i in test]
     kappas = three_way_eval(student_test, teacher_test, gold_test)
     calib = judge.calibration([texts[i] for i in test], gold_test)
-    return {**kappas, "calibration": calib, "n_test": len(test)}
+    return {
+        **kappas,
+        "calibration": calib,
+        "n_test": len(test),
+        "n_test_groups": len({row_groups[i] for i in test}),
+    }
 
 
 # ------------------------------------------------------------------ bench
@@ -186,7 +235,10 @@ def cmd_bench(args) -> int:
     print("[2/5] shared eval: false-hit (adversarial) + distilled judge (vs gold)")
     false_hit = false_hit_eval(adversarial_pairs(40, seed=args.seed), cfg)
     gold_map = load_gold(getattr(args, "gold", None))
-    judge = _judge_eval(cfg, _prompts_from_scenarios(tier_b), seed=args.seed, gold_map=gold_map)
+    judge = _judge_eval(
+        cfg, _prompts_from_scenarios(tier_b), seed=args.seed,
+        gold_map=gold_map, groups=_prompt_groups_from_scenarios(tier_b),
+    )
 
     # Tier-A gets NO shared judge/false-hit (they are corpus-independent and
     # belong to the Tier-B headline) so tier_a_kpis stays purely Tier-A.

@@ -1,6 +1,8 @@
 """Unit tests for the M2 heuristic + judge-gated router."""
 from __future__ import annotations
 
+import pytest
+
 from aegis.config import AegisConfig
 from aegis.providers import ChatRequest
 from aegis.router import HeuristicRouter, JudgeGatedRouter, get_router
@@ -64,5 +66,8 @@ def test_judge_gate_disabled_does_not_escalate():
 def test_get_router_factory():
     assert isinstance(get_router(AegisConfig(router="heuristic")), HeuristicRouter)
     assert isinstance(get_router(AegisConfig(router="judge_gated")), JudgeGatedRouter)
-    # unimplemented "learned" stretch goal falls back to the heuristic, not a stub
-    assert isinstance(get_router(AegisConfig(router="learned")), HeuristicRouter)
+    # unknown/unimplemented routers fail loudly rather than silently substituting
+    with pytest.raises(ValueError):
+        get_router(AegisConfig(router="learned"))
+    with pytest.raises(ValueError):
+        get_router(AegisConfig(router="bogus"))

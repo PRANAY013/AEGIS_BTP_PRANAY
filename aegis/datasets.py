@@ -33,6 +33,16 @@ TIER_REAL = "B-real"
 
 # roles/speaker labels that count as a user turn (-> an llm-step prompt)
 _USER_ROLES = {"user", "human"}
+_SHAREGPT_ROLE_MAP = {
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "system": "system",
+    "tool": "tool",
+    "function": "tool",
+    "observation": "tool",
+}
 
 
 def _content_to_str(value) -> str:
@@ -55,44 +65,77 @@ def _content_to_str(value) -> str:
     return ""
 
 
-def _user_prompts_from_record(obj: dict) -> list[str]:
-    """Extract the ordered user-turn prompts from one trace record.
+def _normalized_message(role: str, content, extra: dict | None = None) -> dict:
+    msg: dict = {"role": role, "content": content}
+    if extra:
+        for k in ("tool_calls", "tool_call_id", "name"):
+            if k in extra and extra[k] is not None:
+                msg[k] = extra[k]
+    return msg
+
+
+def _turns_from_record(obj: dict) -> list[dict]:
+    """Extract ordered user-turn requests WITH full conversation history.
 
     Supports two shapes:
       * OpenAI chat:  ``{"messages": [{"role", "content"}, ...]}``
       * ShareGPT:     ``{"conversations": [{"from", "value"}, ...]}``
-    Returns [] if the record matches neither shape or has no user turns.
+    Each returned turn is ``{"prompt": str, "messages": [...]}`` where
+    ``messages`` is the full prefix up to and including that user turn (system,
+    assistant, tool history preserved). Returns [] if unusable.
     """
-    prompts: list[str] = []
+    raw: list[dict] = []
     if isinstance(obj.get("messages"), list):
         for m in obj["messages"]:
             if not isinstance(m, dict):
                 continue
-            if str(m.get("role", "")).lower() in _USER_ROLES:
-                text = _content_to_str(m.get("content"))
-                if text:
-                    prompts.append(text)
+            role = str(m.get("role", "")).lower()
+            if not role:
+                continue
+            raw.append(_normalized_message(role, m.get("content"), m))
     elif isinstance(obj.get("conversations"), list):
         for m in obj["conversations"]:
             if not isinstance(m, dict):
                 continue
-            if str(m.get("from", "")).lower() in _USER_ROLES:
-                text = _content_to_str(m.get("value"))
-                if text:
-                    prompts.append(text)
-    return prompts
+            src_role = str(m.get("from", "")).lower()
+            role = _SHAREGPT_ROLE_MAP.get(src_role, src_role)
+            if not role:
+                continue
+            raw.append(_normalized_message(role, m.get("value"), m))
+
+    turns: list[dict] = []
+    history: list[dict] = []
+    for m in raw:
+        history.append(m)
+        if m.get("role") in _USER_ROLES:
+            text = _content_to_str(m.get("content"))
+            if text:
+                turns.append({
+                    "prompt": text,
+                    "messages": [dict(h) for h in history],
+                })
+    return turns
 
 
-def _real_scenario(index: int, prompts: list[str]) -> Scenario:
+def _user_prompts_from_record(obj: dict) -> list[str]:
+    """Backward-compatible helper: just the ordered user texts."""
+    return [t["prompt"] for t in _turns_from_record(obj)]
+
+
+def _real_scenario(index: int, turns: list[dict] | list[str]) -> Scenario:
     """A minimal ``plan -> llm[, llm ...]`` Scenario for one real conversation.
 
-    One llm step per real user turn (so multi-turn conversations issue multiple
-    gateway calls, exactly like the mock agent's llm steps). Labels carry NO
-    injected signal — duplication is discovered downstream from the prompts.
+    One llm step per real user turn, carrying the full multi-turn ``messages``
+    history so system/assistant/tool context is preserved at gateway call time.
+    Labels carry NO injected signal — duplication is discovered downstream.
     """
     steps: list[dict] = [{"type": "plan", "name": f"real-{index}"}]
-    for prompt in prompts:
-        steps.append({"type": "llm", "prompt": prompt})
+    for turn in turns:
+        if isinstance(turn, str):
+            steps.append({"type": "llm", "prompt": turn})
+        else:
+            steps.append({"type": "llm", "prompt": turn["prompt"],
+                          "messages": turn["messages"]})
     labels = {
         # Same shape the mock generator uses, but everything held-out is empty:
         # nothing is planted, so mechanism scoring reports no injected failures
@@ -116,12 +159,30 @@ def llm_prompts(scenarios) -> list[str]:
     return out
 
 
+def llm_items(scenarios) -> list[dict]:
+    """Structured llm-step items (prompt + full multi-turn messages) in order."""
+    out: list[dict] = []
+    for sc in scenarios:
+        for step in sc.steps:
+            if step.get("type") != "llm" or not step.get("prompt"):
+                continue
+            messages = step.get("messages")
+            if not isinstance(messages, list) or not messages:
+                messages = [{"role": "user", "content": step["prompt"]}]
+            out.append({
+                "prompt": step["prompt"],
+                "messages": [dict(m) for m in messages if isinstance(m, dict)],
+            })
+    return out
+
+
 def load_trace_corpus(path: str) -> list[Scenario]:
     """Load a JSONL trace file into ``Tier B-real`` :class:`Scenario` objects.
 
     Each line is one conversation, in either the OpenAI ``{"messages": [...]}``
     shape or the ShareGPT ``{"conversations": [...]}`` shape. Every user turn
-    becomes an llm-step prompt on a minimal ``plan -> llm`` Scenario.
+    becomes an llm step with full multi-turn history on a minimal
+    ``plan -> llm`` Scenario.
 
     Robust and deterministic: blank lines, non-JSON lines, records matching
     neither shape, and records with no user turn are skipped and counted (the
@@ -143,11 +204,11 @@ def load_trace_corpus(path: str) -> list[Scenario]:
             if not isinstance(obj, dict):
                 skipped += 1
                 continue
-            prompts = _user_prompts_from_record(obj)
-            if not prompts:
+            turns = _turns_from_record(obj)
+            if not turns:
                 skipped += 1
                 continue
-            scenarios.append(_real_scenario(index, prompts))
+            scenarios.append(_real_scenario(index, turns))
             index += 1
     if skipped:
         logger.warning("load_trace_corpus(%s): skipped %d malformed/empty record(s)",

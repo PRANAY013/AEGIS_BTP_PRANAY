@@ -76,13 +76,19 @@ class JudgeGatedRouter:
 
 
 def get_router(config):
-    """Factory. Default is the plain heuristic router (DESIGN.md §7 M2)."""
+    """Factory. Default is the plain heuristic router (DESIGN.md §7 M2).
+
+    Unknown/unimplemented routers fail loudly instead of silently substituting
+    the heuristic router.
+    """
     kind = getattr(config, "router", "heuristic")
     base = HeuristicRouter()
+    if kind == "heuristic":
+        return base
     if kind == "judge_gated":
         return JudgeGatedRouter(
             base, escalate_on_uncertainty=getattr(config, "router_escalate_on_uncertainty", True)
         )
-    # "heuristic" (default) and the not-yet-implemented "learned" stretch goal
-    # both fall back to the honest heuristic rather than a stub.
-    return base
+    raise ValueError(
+        f"unknown router {kind!r}: supported values are 'heuristic' and 'judge_gated'"
+    )

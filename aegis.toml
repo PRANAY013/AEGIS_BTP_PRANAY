@@ -12,15 +12,21 @@ ann = "brute"            # "brute" (default) | "hnsw" (extra: fast)
 
 [cache]
 cache_store = "memory"   # "memory" (default) | "redis" (extra: cache)
+namespace = "default"    # cache isolation namespace
 default_cache_mode = "exact"   # per-route default: "off" | "exact" | "semantic"
 similarity_threshold = 0.83     # tuned on a DEV split only (DESIGN.md §11.3)
 cache_ttl_s = 3600.0
 cache_max_entries = 10000
 
 [provider]
-provider = "mock"        # "mock" (offline, free, deterministic) | "openai" | "anthropic"
+provider = "mock"        # "mock" (offline, free, deterministic) | "local"/"ollama" | "openai" | "anthropic" | "azure"
+provider_base_url = ""   # e.g. "https://api.groq.com/openai/v1" for hosted OpenAI-compatible endpoints
+local_base_url = "http://localhost:11434/v1"   # Ollama / LM Studio / llama.cpp / vLLM
 small_model = "mock-small"
 large_model = "mock-large"
+
+[gateway]
+allow_insecure_local_admin = false   # local-dev opt-in only; admin writes fail closed by default
 
 [router]
 router = "heuristic"     # "heuristic" (default) | "judge_gated"

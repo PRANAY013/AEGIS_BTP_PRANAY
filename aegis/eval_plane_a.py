@@ -68,6 +68,7 @@ def replay_decision_layer(baseline_store, config) -> dict:
     sem_texts: list[str] = []            # request text per stored row (for the verifier)
     sem_mat: np.ndarray | None = None    # rows are L2-normalized embeddings
 
+    per_request_trace_id: list[str] = []
     per_base_cost: list[float] = []
     per_aegis_cost: list[float] = []
     per_base_lat: list[float] = []
@@ -88,6 +89,7 @@ def replay_decision_layer(baseline_store, config) -> dict:
 
     for span in baseline_store.iter_llm_spans():
         n += 1
+        per_request_trace_id.append(span.trace_id)
         base_cost = float(span.cost or 0.0)
         base_latency = float(span.latency_ms or 0.0)
         per_base_cost.append(base_cost)
@@ -160,6 +162,7 @@ def replay_decision_layer(baseline_store, config) -> dict:
         "per_request_aegis_latency": per_aegis_lat,
         "baseline_latency_total": base_lat,
         "aegis_latency_total": aegis_lat,
+        "per_request_trace_id": per_request_trace_id,
         "per_request_baseline_cost": per_base_cost,
         "per_request_aegis_cost": per_aegis_cost,
     }

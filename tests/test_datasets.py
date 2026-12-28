@@ -17,6 +17,7 @@ from aegis.config import AegisConfig
 from aegis.datasets import (
     TIER_REAL,
     corpus_stats,
+    llm_items,
     llm_prompts,
     load_trace_corpus,
 )
@@ -92,6 +93,59 @@ def test_sharegpt_shape(tmp_path):
     assert llm_prompts(scenarios) == ["q1", "q2"]
 
 
+def test_multi_turn_history_preserved_per_turn(tmp_path):
+    p = tmp_path / "mt.jsonl"
+    p.write_text(
+        '{"messages": ['
+        '{"role": "system", "content": "sys rule"},'
+        '{"role": "user", "content": "q1"},'
+        '{"role": "assistant", "content": "a1"},'
+        '{"role": "tool", "tool_call_id": "c1", "content": "tool result"},'
+        '{"role": "user", "content": [{"type": "text", "text": "q2"}]}'
+        ']}\n'
+        '{"conversations": ['
+        '{"from": "system", "value": "sg sys"},'
+        '{"from": "human", "value": "h1"},'
+        '{"from": "gpt", "value": "g1"},'
+        '{"from": "human", "value": "h2"}'
+        ']}\n'
+    )
+    scenarios = load_trace_corpus(str(p))
+    assert len(scenarios) == 2
+    items = llm_items(scenarios)
+    assert [it["prompt"] for it in items] == ["q1", "q2", "h1", "h2"]
+    # second turn includes system + assistant + tool + prior user history
+    msgs = items[1]["messages"]
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool", "user"]
+    assert msgs[0]["content"] == "sys rule"
+    assert msgs[2]["content"] == "a1"
+    assert msgs[3]["tool_call_id"] == "c1"
+    assert msgs[-1]["content"] == [{"type": "text", "text": "q2"}]
+    # ShareGPT shape also preserves history with mapped roles
+    sg = items[3]["messages"]
+    assert [m["role"] for m in sg] == ["system", "user", "assistant", "user"]
+    assert sg[0]["content"] == "sg sys" and sg[2]["content"] == "g1"
+
+
+def test_run_corpus_bench_passes_structured_messages_to_quality(tmp_path, monkeypatch):
+    scenarios = load_trace_corpus(_SAMPLE)
+    cfg = dataclasses.replace(
+        AegisConfig.load("does-not-exist.toml"),
+        provider="mock", embedder="hashing", seed=1,
+    )
+    seen = {}
+    real_quality = real_bench.quality_eval
+
+    def spy(items, config, oracle=None):
+        seen["items"] = list(items)
+        return real_quality(items, config, oracle=oracle)
+
+    monkeypatch.setattr(real_bench, "quality_eval", spy)
+    real_bench.run_corpus_bench(scenarios, cfg, str(tmp_path / "real"))
+    assert seen["items"]
+    assert all("messages" in it and it["messages"] for it in seen["items"])
+
+
 def test_run_corpus_bench_on_sample(tmp_path):
     """Full pipeline over real traces on the offline mock provider."""
     scenarios = load_trace_corpus(_SAMPLE)
@@ -138,6 +192,37 @@ def test_run_corpus_bench_is_deterministic(tmp_path):
         b["kpis"]["headline"]["cost_saved_pct"]["value"]
     assert a["kpis"]["headline"]["cache_hit_rate"]["value"] == \
         b["kpis"]["headline"]["cache_hit_rate"]["value"]
+
+
+def test_real_bench_strict_refuses_mock(tmp_path):
+    rc = real_bench.main([
+        "--config", "does-not-exist.toml", "--traces", _SAMPLE,
+        "--out", str(tmp_path / "o"), "--provider", "mock", "--strict",
+    ])
+    assert rc != 0
+
+
+def test_real_bench_strict_unreachable_provider_nonzero(tmp_path, monkeypatch):
+    monkeypatch.setenv("AEGIS_LOCAL_BASE_URL", "http://127.0.0.1:1/v1")
+    rc = real_bench.main([
+        "--config", "does-not-exist.toml", "--traces", _SAMPLE,
+        "--out", str(tmp_path / "o"), "--provider", "local", "--strict",
+    ])
+    assert rc != 0
+
+
+def test_real_run_script_strict_exits_nonzero_when_unreachable(tmp_path):
+    import subprocess
+
+    script = os.path.join(_REPO_ROOT, "scripts", "real_run.sh")
+    env = dict(os.environ)
+    env["AEGIS_LOCAL_BASE_URL"] = "http://127.0.0.1:1/v1"
+    proc = subprocess.run(
+        ["bash", script, "--strict", _SAMPLE, str(tmp_path / "out")],
+        cwd=_REPO_ROOT, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert proc.returncode != 0
+    assert "strict" in (proc.stdout + proc.stderr).lower()
 
 
 def test_st_embedder_path_if_available(tmp_path):

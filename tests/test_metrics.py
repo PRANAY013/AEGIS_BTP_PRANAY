@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from aegis.config import AegisConfig
 from aegis.eval_plane_a import replay_decision_layer
 from aegis.eval_plane_b import false_hit_eval, quality_eval
-from aegis.metrics import compute_kpis
+from aegis.metrics import _wilson_ci, compute_kpis
 from aegis.schema import KIND_LLM, OUTCOME_FAIL, Span, Trace
 from aegis.store import TraceStore
 
@@ -60,6 +62,9 @@ def test_compute_kpis_structure_and_positive_savings(tmp_path):
     sig = report["headline"]["significance"]
     assert sig["method"] == "holm-bonferroni"
     assert len(sig["pvalues"]) == len(sig["rejected"]) == len(sig["metrics"])
+    assert len(sig["metrics"]) > 2  # full family, not just cost + quality
+    assert {"cost_saved_abs", "cache_hit_rate", "latency_delta",
+            "downroute_quality_delta", "false_hit_rate"} <= set(sig["metrics"])
     assert all(p >= 1e-4 for p in sig["pvalues"])  # pseudo-p floored, never 0.0
     # meta bookkeeping
     assert report["meta"]["n_treatment_traces"] == 1
@@ -92,6 +97,28 @@ def test_compute_kpis_mechanism_tier_from_meta(tmp_path):
     assert mech  # non-empty because meta labels exist
     assert mech["injected_failure"]["recall"] == 1.0
     assert mech["duplication_recovery"] == 1.0
+
+
+def test_false_hit_wilson_uses_raw_integer_counts(tmp_path):
+    cfg = AegisConfig()
+    base = _store(tmp_path, "fb.sqlite")
+    treat = _store(tmp_path, "ft.sqlite")
+    # Float rates round to a different reconstructed count than the raw ints.
+    false_hit = {
+        "n": 3,
+        "hits": 2,
+        "false_hits_count": 1,
+        "hit_rate": 1.0 / 3.0,
+        "false_hit_rate": 0.5,
+        "false_hits": ["x"],
+    }
+    report = compute_kpis(base, treat, false_hit=false_hit, config=cfg)
+    fh = report["headline"]["false_hit_rate"]
+    assert fh["hits"] == 2
+    assert fh["false_hits"] == 1
+    lo, hi = _wilson_ci(1, 2)
+    assert fh["lo"] == pytest.approx(lo, abs=1e-4)
+    assert fh["hi"] == pytest.approx(hi, abs=1e-4)
 
 
 def test_compute_kpis_judge_split(tmp_path):

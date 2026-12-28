@@ -19,6 +19,8 @@ _ENV_OVERLAY = {
     "AEGIS_BASE_URL": "provider_base_url",
     "AEGIS_SMALL_MODEL": "small_model",
     "AEGIS_LARGE_MODEL": "large_model",
+    "AEGIS_NAMESPACE": "namespace",
+    "AEGIS_ALLOW_INSECURE_LOCAL_ADMIN": "allow_insecure_local_admin",
 }
 
 
@@ -83,10 +85,12 @@ class AegisConfig:
     # --- cache ---
     cache_store: str = "memory"     # "memory" (default) | "redis"
     redis_url: str = "redis://localhost:6379/0"
+    namespace: str = "default"      # cache isolation namespace
     default_cache_mode: str = "exact"   # per-route default: "off" | "exact" | "semantic"
     similarity_threshold: float = 0.83  # tuned on DEV split only (see DESIGN.md §11.3)
     cache_ttl_s: float = 3600.0
     cache_max_entries: int = 10000
+    allow_insecure_local_admin: bool = False  # explicit dev opt-in for /admin writes
 
     # --- models / provider ---
     provider: str = "mock"          # "mock" (offline) | "local"/"ollama" | "openai"/"anthropic"/"azure"

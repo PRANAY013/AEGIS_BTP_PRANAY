@@ -87,6 +87,39 @@ def test_cohen_kappa_total_disagreement_is_negative():
     assert k < 0.0
 
 
+def test_cluster_bootstrap_wider_than_iid_for_clustered_data():
+    # 4 clusters x 5 identical observations each: i.i.d. resampling pretends
+    # there are 20 independent samples; cluster bootstrap sees only 4.
+    data = [0.0] * 5 + [1.0] * 5 + [0.0] * 5 + [1.0] * 5
+    clusters = ["c1"] * 5 + ["c2"] * 5 + ["c3"] * 5 + ["c4"] * 5
+    iid = stats.bootstrap_ci(data, iters=3000, seed=1)
+    cl = stats.cluster_bootstrap_ci(data, clusters, iters=3000, seed=1)
+    assert cl["mean"] == iid["mean"] == 0.5
+    assert (cl["hi"] - cl["lo"]) > (iid["hi"] - iid["lo"])
+    assert cl == stats.bootstrap_ci(data, iters=3000, seed=1, clusters=clusters)
+
+
+def test_cluster_bootstrap_requires_aligned_clusters():
+    try:
+        stats.bootstrap_ci([1.0, 2.0], clusters=["only-one"])
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("expected ValueError for misaligned clusters")
+
+
+def test_paired_cluster_bootstrap_deterministic_and_brackets_mean():
+    a = [10.0, 9.0, 8.0, 3.0, 2.0, 1.0]
+    b = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    clusters = ["t1", "t1", "t1", "t2", "t2", "t2"]
+    r1 = stats.cluster_paired_bootstrap(a, b, clusters, iters=2000, seed=3)
+    r2 = stats.cluster_paired_bootstrap(a, b, clusters, iters=2000, seed=3)
+    assert r1 == r2
+    assert r1["mean_delta"] == (sum(a) - sum(b)) / len(a)
+    assert r1["lo"] <= r1["mean_delta"] <= r1["hi"]
+    assert 0.0 <= r1["p_two_sided"] <= 1.0
+
+
 def test_holm_bonferroni_basic():
     # smallest p rejected, clearly-null large p not rejected
     rejected = stats.holm_bonferroni([0.001, 0.6, 0.04], alpha=0.05)

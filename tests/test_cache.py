@@ -1,7 +1,10 @@
 """Unit tests for the M2 cache layer (verifier, exact cache, semantic cache)."""
 from __future__ import annotations
 
+import sys
 import time
+
+import pytest
 
 from aegis.ann import get_index
 from aegis.cache import ExactCache, HeuristicVerifier, SemanticCache
@@ -126,3 +129,23 @@ def test_semantic_ttl_expiry_is_miss():
     time.sleep(0.06)
     hit, resp, sim, matched, vp = sc.lookup(q, emb.embed(q))
     assert hit is False and resp is None
+
+
+def test_semantic_cache_scope_isolation():
+    sc, emb = _semantic_cache()
+    q1 = "What is the capital of France?"
+    q2 = "What is the capital of France"
+    sc.put(q1, emb.embed(q1), _resp("Paris"), scope="agent-a")
+    # Near-duplicate in a different isolation scope must NOT hit.
+    hit, resp, _sim, _matched, _vp = sc.lookup(q2, emb.embed(q2), scope="agent-b")
+    assert hit is False and resp is None
+    # Same scope still hits.
+    hit, resp, _sim, _matched, _vp = sc.lookup(q2, emb.embed(q2), scope="agent-a")
+    assert hit is True and resp.text == "Paris"
+
+
+def test_exact_cache_redis_failure_is_loud(monkeypatch):
+    monkeypatch.setitem(sys.modules, "redis", None)  # simulate redis not installed
+    cfg = AegisConfig(cache_store="redis", redis_url="redis://localhost:6379/0")
+    with pytest.raises(RuntimeError, match="Redis is unavailable"):
+        ExactCache(cfg)

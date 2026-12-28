@@ -9,7 +9,8 @@ Safe-by-default is the whole point (DESIGN.md §5, §7 M2):
     ``HeuristicVerifier`` minimal-pair guard before it is served.
 
 Everything here is numpy-only and offline; Redis is an optional, lazily-imported
-store for the exact cache and silently falls back to memory if unavailable.
+store for the exact cache. Configuring ``cache_store = "redis"`` fails loudly if
+Redis is unavailable rather than silently degrading to per-process memory.
 """
 from __future__ import annotations
 
@@ -106,8 +107,8 @@ class ExactCache:
     """TTL + max-entries (LRU) map ``exact_key -> ChatResponse``.
 
     In-memory by default; if ``config.cache_store == "redis"`` it lazily tries to
-    connect to Redis and silently falls back to memory on any failure (Redis is
-    an optional dependency, and AEGIS must run fully offline out of the box).
+    connect to Redis. Failure is loud (RuntimeError) instead of silently falling
+    back to per-process RAM; the default ``"memory"`` store remains fully offline.
     """
 
     def __init__(self, config):
@@ -126,8 +127,10 @@ class ExactCache:
             client = redis.Redis.from_url(url)
             client.ping()
             return client
-        except Exception:
-            return None  # fall back to memory
+        except Exception as exc:
+            raise RuntimeError(
+                f"cache_store='redis' requested but Redis is unavailable at {url!r}: {exc}"
+            ) from exc
 
     # --- redis (de)serialization ---
     @staticmethod
@@ -186,40 +189,46 @@ class SemanticCache:
         self.threshold = float(threshold)
         self.verifier = verifier
         self.ttl_s = float(ttl_s)
-        self._entries: dict[str, dict] = {}  # id -> {query, resp, ts}
+        self._entries: dict[str, dict] = {}  # id -> {query, resp, ts, scope}
 
-    def put(self, semantic_text: str, embedding: np.ndarray, resp: ChatResponse) -> None:
+    def put(self, semantic_text: str, embedding: np.ndarray, resp: ChatResponse,
+            scope: Optional[str] = None) -> None:
         entry_id = new_id("sc_")
         self.index.add(entry_id, np.asarray(embedding, dtype=np.float32))
         self._entries[entry_id] = {
             "query": semantic_text,
             "resp": resp,
             "ts": time.time(),
+            "scope": scope,
         }
 
-    def lookup(self, semantic_text: str, embedding: np.ndarray):
+    def lookup(self, semantic_text: str, embedding: np.ndarray,
+               scope: Optional[str] = None):
         """Return (hit, resp, similarity, matched_query, verifier_pass).
 
-        * miss below threshold -> (False, None, sim, matched_query, None)
-        * above threshold but verifier fails -> (False, None, sim, matched_query, False)
-        * above threshold and verifier passes -> (True, resp, sim, matched_query, True)
+        Only entries with the identical isolation ``scope`` are candidates, so
+        tenancy/agent/toolset/model/decoding parameters can never cross-hit.
         """
-        top = self.index.query(np.asarray(embedding, dtype=np.float32), k=1)
-        if not top:
+        total = len(self._entries)
+        if total == 0:
             return (False, None, 0.0, None, None)
-        entry_id, sim = top[0]
-        entry = self._entries.get(entry_id)
-        if entry is None:
-            return (False, None, float(sim), None, None)
-        if self.ttl_s > 0 and (time.time() - entry["ts"]) > self.ttl_s:
-            return (False, None, float(sim), entry["query"], None)  # expired
-        matched_query = entry["query"]
-        if sim < self.threshold:
-            return (False, None, float(sim), matched_query, None)
-        verifier_pass = self.verifier.verify(semantic_text, matched_query)
-        if not verifier_pass:
-            return (False, None, float(sim), matched_query, False)
-        return (True, entry["resp"], float(sim), matched_query, True)
+        candidates = self.index.query(np.asarray(embedding, dtype=np.float32), k=total)
+        for entry_id, sim in candidates:
+            entry = self._entries.get(entry_id)
+            if entry is None:
+                continue
+            if entry.get("scope") != scope:
+                continue
+            if self.ttl_s > 0 and (time.time() - entry["ts"]) > self.ttl_s:
+                return (False, None, float(sim), entry["query"], None)  # expired
+            matched_query = entry["query"]
+            if sim < self.threshold:
+                return (False, None, float(sim), matched_query, None)
+            if not self.verifier.verify(semantic_text, matched_query):
+                return (False, None, float(sim), matched_query, False)
+            return (True, entry["resp"], float(sim), matched_query, True)
+        # No entry in this isolation scope.
+        return (False, None, 0.0, None, None)
 
     def __len__(self) -> int:
         return len(self._entries)

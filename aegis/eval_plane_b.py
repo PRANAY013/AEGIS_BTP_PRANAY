@@ -18,10 +18,55 @@ from typing import Any, Optional
 import numpy as np
 
 from .embeddings import get_embedder
-from .judge import quality_label_from_answer
-from .providers import ChatRequest, get_provider
+from .providers import ChatRequest, canonical_answer, content_to_text, get_provider
 
 _NEG_WORDS = {"not", "no", "never", "n't", "without", "cannot", "can't"}
+
+
+class TaskOracle:
+    """Pluggable grader: ``score(item, response_text) -> (passed, details)``.
+
+    A real deployment MUST provide an oracle matched to the benchmark (JSON
+    schema/tool AST check, sandboxed code execution, exact match, etc.). There
+    is deliberately no default that inspects mock-only ``::DEGRADED`` markers
+    for real providers.
+    """
+
+    def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
+        raise NotImplementedError
+
+
+def _messages_for(item: Any) -> list[dict]:
+    """Full chat messages for an eval item (preserving multi-turn context)."""
+    if isinstance(item, dict):
+        msgs = item.get("messages")
+        if isinstance(msgs, list) and msgs:
+            return [m for m in msgs if isinstance(m, dict)]
+    return [{"role": "user", "content": _prompt_str(item)}]
+
+
+class MockOracle(TaskOracle):
+    """Exact oracle for the deterministic MockProvider (unit tests / offline bench)."""
+
+    def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
+        from .providers import _prompt_text
+
+        expected = canonical_answer(_prompt_text(ChatRequest(
+            model="mock-oracle", messages=_messages_for(item)
+        )))
+        passed = response_text == expected
+        return passed, {"expected": expected}
+
+
+class ExactMatchOracle(TaskOracle):
+    """Compare the response text against an expected answer on the item."""
+
+    def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
+        expected = None
+        if isinstance(item, dict):
+            expected = item.get("expected") or item.get("answer")
+        passed = expected is not None and response_text.strip() == str(expected).strip()
+        return passed, {"expected": expected}
 
 
 def _prompt_str(item: Any) -> str:
@@ -29,23 +74,43 @@ def _prompt_str(item: Any) -> str:
     if isinstance(item, str):
         return item
     if isinstance(item, dict):
-        return str(item.get("prompt") or item.get("text") or item.get("input") or "")
-    return str(item)
+        direct = item.get("prompt") or item.get("text") or item.get("input")
+        if direct:
+            return str(direct)
+        msgs = item.get("messages")
+        if isinstance(msgs, list) and msgs:
+            for m in reversed(msgs):
+                if isinstance(m, dict) and m.get("role") in ("user", "human"):
+                    text = content_to_text(m.get("content"))
+                    if text:
+                        return text
+    return str(item) if not isinstance(item, dict) else ""
 
 
-def _generate(provider, model: str, prompt: str) -> str:
-    req = ChatRequest(model=model, messages=[{"role": "user", "content": prompt}])
+def _generate(provider, model: str, item: Any) -> str:
+    req = ChatRequest(model=model, messages=_messages_for(item))
     return provider.complete(req).text
 
 
-def quality_eval(scenarios_or_prompts, config, provider=None) -> dict:
+def quality_eval(scenarios_or_prompts, config, provider=None, oracle: Optional[TaskOracle] = None) -> dict:
     """Measure the quality delta of down-routing: generate on small AND large.
 
-    Labels come from `quality_label_from_answer` (1 == canonical). A per-prompt
-    "degradation" is a case the large model got right but the small model did
-    not -- i.e. the honest quality cost paid to down-route that prompt.
+    Grades each answer through a pluggable :class:`TaskOracle`. Only the mock
+    provider gets the built-in exact :class:`MockOracle`; any real provider must
+    pass an explicit oracle (otherwise this raises instead of silently reporting
+    a bogus ``0.0`` quality delta via mock-only markers).
     """
     provider = provider or get_provider(config)
+    if oracle is None:
+        if getattr(config, "provider", "mock") != "mock":
+            raise RuntimeError(
+                f"quality_eval requires an explicit TaskOracle for provider "
+                f"{getattr(config, 'provider', None)!r}; refusing mock ::DEGRADED grading"
+            )
+        oracle = MockOracle()
+    elif not isinstance(oracle, TaskOracle) and not hasattr(oracle, "score"):
+        raise TypeError("oracle must implement score(item, response_text) -> (passed, details)")
+
     small_model = getattr(config, "small_model", "mock-small")
     large_model = getattr(config, "large_model", "mock-large")
 
@@ -53,9 +118,10 @@ def quality_eval(scenarios_or_prompts, config, provider=None) -> dict:
     large_correct: list[int] = []
     degradations: list[int] = []
     for item in scenarios_or_prompts:
-        prompt = _prompt_str(item)
-        s_lab = quality_label_from_answer(_generate(provider, small_model, prompt))
-        l_lab = quality_label_from_answer(_generate(provider, large_model, prompt))
+        s_text = _generate(provider, small_model, item)
+        l_text = _generate(provider, large_model, item)
+        s_lab = int(bool(oracle.score(item, s_text)[0]))
+        l_lab = int(bool(oracle.score(item, l_text)[0]))
         small_correct.append(s_lab)
         large_correct.append(l_lab)
         degradations.append(int(l_lab == 1 and s_lab == 0))
@@ -69,6 +135,7 @@ def quality_eval(scenarios_or_prompts, config, provider=None) -> dict:
         "small_correct": small_correct,
         "large_correct": large_correct,
         "degradations": degradations,
+        "oracle": type(oracle).__name__,
     }
 
 
@@ -140,6 +207,8 @@ def false_hit_eval(pairs, config, verifier=None) -> dict:
 
     return {
         "n": n,
+        "hits": int(hits),
+        "false_hits_count": int(len(false_hits)),
         "hit_rate": (hits / n) if n else 0.0,
         "false_hit_rate": (len(false_hits) / hits) if hits else 0.0,
         "false_hits": false_hits,
