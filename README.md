@@ -1,123 +1,182 @@
 # AEGIS — Agent Efficiency, Graph-Intelligence & Scoring
 
-Local-first infrastructure that makes any LLM agent **cheaper and more reliable**, with **~zero LLM cost at its own runtime**. AEGIS observes agent traces, mines them as graphs, serves runtime savings through a caching + routing gateway, and proves the gains with a free deterministic-replay + distilled-judge eval loop.
+**Toward a Local-First Artificial Cognitive Architecture for Agent Trajectory Prediction, Graph Experience Retrieval, and Calibrated Scoring — with zero autoregressive LLM calls in AEGIS's own runtime.**
 
-Every AEGIS runtime path is local CPU (hashing embeddings, ANN, graph algorithms, small numpy classifiers). The only LLM in the picture is the agent being optimized — never AEGIS's own machinery. It runs fully offline out of the box via a deterministic `MockProvider`, so nothing here needs an API key, a network, or a GPU.
+---
 
-See **[DESIGN.md](DESIGN.md)** for the full design and the adversarial-review rationale behind every choice.
+## The Core Idea
 
-## Quickstart (offline, ~1 second)
+Modern AI agents have moved rapidly through `LLM → Prompt → Context → RAG → MCP → Agents → Harness → Automated Harness`, yet almost every agent still starts each run with **procedural amnesia**: it repeats the same tool-call errors, loops on dead-end states, and pays frontier-model cost for routine steps. Most existing fixes try to solve this by calling *more* LLMs in the hot path (online reflection, LLM-as-judge, prompt rewriting), which multiplies latency and cost.
 
-```bash
-pip install -e .            # numpy only; add '.[serve]' for the HTTP gateway
-python -m aegis.cli bench --n 300     # or: aegis bench --n 300
-open artifacts/report.html            # self-contained dashboard
-```
+**AEGIS takes the opposite path — Graph & Cognition on local compute.**  
+Instead of adding another LLM to supervise the agent, AEGIS sits in front of any OpenAI-compatible agent as a fail-open local proxy (`<= 15 ms` control-plane budget) that turns execution history into a closed learning loop:
 
-Or with **make**: `make install-dev && make demo` (runs the benchmark and opens the report). Run `make help` for all targets.
+1. **Observe (`M1 Trace Store`):** Record every LLM call, tool invocation, and decision into a typed trajectory graph (`Span` + `Edge` + `Decision`).
+2. **Predict (`Agent Trajectory Prediction` — v2 spec):** Estimate failure risk, loop onset, and small-model sufficiency from the live trajectory prefix *before* the next model call fires.
+3. **Retrieve (`Graph Experience Retrieval` — v2 spec):** Match the active prefix against historical trajectory subgraphs to extract **contrastive fork-point lessons** (what succeeded vs. what failed from the same state), compiled deterministically into bounded, injection-safe guidance.
+4. **Gate & Verify (`Scoring & Calibration`):** Serve exact and verifier-gated semantic cache hits, route easy steps to small/local models under calibrated uncertainty bounds, and prove deltas with deterministic counterfactual replay + execution oracles.
 
-## Documentation
+---
 
-| Doc | What it covers |
-|---|---|
-| [DESIGN.md](DESIGN.md) | Full design + the adversarial-review rationale behind every choice |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module map, data flow, data model, extensibility points |
-| [docs/API.md](docs/API.md) | HTTP + Python API + CLI + configuration reference |
-| [docs/EVALUATION.md](docs/EVALUATION.md) | Research questions, 3-tier corpus, statistical protocol, threats to validity |
-| [docs/RESULTS.md](docs/RESULTS.md) | The actual benchmark numbers (with CIs) and honest interpretation |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | What's done, what's possible, what's deliberately deferred |
-| [docs/REPORT.md](docs/REPORT.md) | Thesis-style capstone report (the academic deliverable) |
-| [docs/REAL_RUN.md](docs/REAL_RUN.md) | Run on **real traces + a real model** (the external-validity path) |
-| [docs/thesis.tex](docs/thesis.tex) | LaTeX thesis (compile with `pdflatex`) |
-| [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) | Dev workflow · release notes |
+## Implementation Status: What Runs Today (`v1`) vs. What Is Specified (`v2`)
 
-Example run (`--n 300 --seed 42`, MockProvider). The bench runs **two corpora**: Tier-B (headline, realistic) and Tier-A (mechanism check, planted). Full numbers + CIs in [docs/RESULTS.md](docs/RESULTS.md).
-
-| KPI | Tier-B (headline) | Tier-A (mechanism) | Meaning |
-|---|---|---|---|
-| cost saved % | **93.4** (95% CI 90.5–96.1) | 35.5 | Tier-B is emergent-structure **synthetic** (Zipf over a fixed intent bank), not real traffic — a mechanism demo, not real-world savings |
-| cache hit-rate | 0.933 | 0.356 | exact + verifier-gated semantic (0.143 semantic on Tier-B formatting variants) |
-| measured duplication | 0.79 (synthetic) | 0.36 (planted) | 0.79 is a property of the 20-intent bank; higher than realistic traffic |
-| **false-hit rate** | **0.333** [0.15, 0.58] | — | adversarial minimal-pair set incl. word-order the verifier can't catch — honest worst case |
-| downroute quality Δ | 0.277 | — | honest quality cost of routing to the small model |
-| judge student-vs-gold κ | 1.0 *(diagnostic)* | — | mock lexical-separability check, **not** an RQ3 quality claim |
-| safety pass-rate | 1.0 | P/R/F1 = 1.0, dup-recovery 0.99 | invariant checks / mechanism recovery |
-| regressions | **0/300** | 0/300 | deterministic replay: reruns produce identical trajectories |
-| latency | p50 5 ms / p95 805 ms; break-even hit-rate 0.006 | | end-to-end (misses pay embedding overhead), never "excluding embedding" |
-
-For across-seed confidence intervals (workload variance, not just within-run noise): `aegis sweep --n 200 --seeds 10`.
-
-> **Honesty is baked into the tooling.** **Headline = Tier-B**, whose duplication *emerges* from Zipf popularity (measured, not dialed). **Tier-A** (planted duplication) is shown only as a **mechanism check** — never a headline. The **false-hit rate is deliberately non-zero**: the adversarial set includes word-order pairs the heuristic verifier cannot catch, so 0.333 is an honest worst-case, not a circular 0.0. This mirrors the evaluation discipline in DESIGN.md §11.
-
-## Architecture (6 modules, clean boundaries)
-
-| Module | File(s) | Role |
+| Layer | Current Implemented Baseline (`v1`) | Next Evolution ([2026-12-28-aegis-design.md](docs/superpowers/specs/2026-12-28-aegis-design.md)) |
 |---|---|---|
-| M0 Mock Agent + Workload | `aegis/mock_agent.py`, `aegis/workload.py` | deterministic ReAct agent + seeded 3-tier workloads |
-| M1 Trace Store | `aegis/store.py`, `aegis/schema.py` | SQLite spans/edges/decisions, schema-versioned |
-| M2 AgentGate (runtime) | `aegis/gateway.py`, `aegis/cache.py`, `aegis/router.py`, `aegis/policy.py` | exact + verifier-gated semantic cache, cascade router, shadow policy engine, fail-open |
-| M3 TraceGraph Miner | `aegis/miner.py` | interpretable subpath mining → policies (+ Node2Vec/cluster ablation for RQ1) |
-| M4 Eval Suite | `aegis/eval_plane_a.py`, `aegis/eval_plane_b.py`, `aegis/judge.py`, `aegis/stats.py` | Plane A (free: cost/latency/safety/regression) + Plane B (bounded: quality, distilled judge vs gold) |
-| M5 Dashboard | `dashboard/report.py`, `aegis/metrics.py` | self-contained HTML report with CIs and tier labels |
+| **Runtime Gateway (`M2`)** | OpenAI-compatible FastAPI proxy, exact + minimal-pair semantic cache, heuristic/judge-gated cascade router, shadow-first policy engine, fail-open wrapper | Dual-endpoint `small_base_url` / `large_base_url` (local Metal/CUDA + hybrid API), full `tools`/`tool_calls` & decoding-param pass-through, `exact_key` model isolation, `/health` & `/v1/models` |
+| **Trajectory Graph & Prediction (`M1` / `M3`)** | Offline SQLite trace store + interpretable subpath/fingerprint mining + Node2Vec clustering ablation (`Jaccard = 0.6` vs. interpretable) | Online prefix **Trajectory Predictor (`ATP`)** over Weisfeiler-Lehman transition motifs, loop/error dynamics, and span embeddings (`<= 2 ms` CPU) |
+| **Experience Memory** | Exact/semantic response reuse only (`cache-eligible`) | **Contrastive Graph Experience Retrieval (`GER`)** with strict temporal/task-ID isolation, `previously_enriched == False` guard, and `<= 96`-token deterministic lessons |
+| **Scoring & Evaluation (`M4`)** | Plane A counterfactual cache replay + Plane B adversarial false-hit check + numpy `DistilledJudge` + paired bootstrap & Holm–Bonferroni | Two-stage Heuristic + quantized NLI cache verifier, temperature-scaled split conformal risk gating (`ECE < 0.05`), and pluggable execution `TaskOracle`s (BFCL / EvalPlus) |
 
-Data flow: **agent → gateway → provider**, every request traced → **miner** turns traces into policies → gateway applies them (shadow by default) → **eval** proves the delta for free → **dashboard** shows it.
+---
 
-## Commands
+## System Architecture
 
-```bash
-aegis bench   --n 300 --seed 42        # full pipeline -> artifacts/{kpis.json,report.html}
-aegis mock    --n 200 --db run.sqlite  # generate + run a workload into a trace db
-aegis mine    --db run.sqlite          # mine policies + print the failure report
-aegis report  --kpis artifacts/kpis.json --out artifacts/report.html
-aegis gateway --port 8080              # serve the OpenAI-compatible gateway (needs .[serve])
-aegis test                             # run the test suite
+```
+  Target Agent (OpenAI SDK / LangChain / MCP / MockAgent)
+        │
+        ▼  POST /v1/chat/completions   (or Python Gateway.chat)
+┌─────────────────────────────────────────────────────────────────────────┐
+│  M2 · AgentGate (Local CPU · Fail-Open)                                 │
+│   1. Exact Cache (normalized request) ──────────────────▶ 0-token hit   │
+│   2. Semantic Cache (ANN + Verifier) ───────────────────▶ verified hit  │
+│   3. Trajectory Predictor & Conformal Gate (v2) ────────▶ route / coach │
+│   4. Cascade Router (small vs. large) ──▶ Provider (Mock / Local / API) │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ Spans · Edges · Decisions
+                                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  M1 · Trace Store (SQLite)                                              │
+└───────────┬───────────────────────────────────────────┬─────────────────┘
+            │ offline mining & calibration              │ offline eval
+            ▼                                           ▼
+┌───────────────────────────────┐         ┌───────────────────────────────┐
+│  M3 · TraceGraph Miner        │         │  M4 · Eval Suite              │
+│   • Subpath & motif mining    │         │   • Plane A: free replay/safe │
+│   • Policy bundle (shadow)    │         │   • Plane B: quality/false-hit│
+└───────────┬───────────────────┘         └───────────────┬───────────────┘
+            │                                             ▼
+            └─────────────────────────────▶  M5 · HTML Dashboard (CIs & Tiers)
 ```
 
-Point any OpenAI-style client at the gateway (`base_url=http://127.0.0.1:8080/v1`); responses carry an `aegis` block with cache/route/decision metadata.
+---
 
-## Using a local LLM (Ollama / LM Studio / llama.cpp / vLLM)
+## Quickstart (Offline, ~1 Second)
 
-AEGIS treats a local model server as a first-class, **zero-cost** provider (this is the "negligible runtime cost" path the project is built around). Any server exposing the OpenAI `/v1/chat/completions` shape works:
+The core runs on `numpy` alone with a deterministic offline `MockProvider` (no API key, network, or GPU required):
+
+```bash
+pip install -e .                                # numpy-only core; add '.[dev]' for pytest & HTTP gateway
+python -m aegis.cli bench --n 300 --seed 42     # or: aegis bench --n 300 --seed 42
+open artifacts/report.html                      # self-contained dashboard with CIs
+```
+
+Or via `Makefile` / Docker:
+
+```bash
+make install-dev && make demo    # run `make help` for all targets
+docker compose run --rm aegis    # or `docker compose up gateway`
+```
+
+---
+
+## Running with Local or Hosted LLMs (Ollama / vLLM / OpenAI-Compatible)
+
+AEGIS treats local servers as zero-marginal-cost providers (`LocalLLMProvider`, `cost = 0.0`). Any OpenAI-compatible server (`/v1/chat/completions`) works—including **Ollama** / **MLX** on Apple Silicon and **vLLM** on NVIDIA CUDA:
 
 ```toml
 # aegis.toml
 [provider]
-provider = "local"                              # or "ollama"
-local_base_url = "http://localhost:11434/v1"    # Ollama default
+provider = "local"                              # "mock" | "local"/"ollama" | "openai"
+local_base_url = "http://localhost:11434/v1"    # Ollama default (or vLLM endpoint)
 small_model = "qwen2.5:1.5b"
-large_model = "llama3.1:8b"
+large_model = "qwen2.5:7b"
 ```
 
-Or via env: `AEGIS_LOCAL_BASE_URL=http://localhost:11434/v1`. Then `aegis bench` / `aegis gateway` route through the local model — cost is reported as `0.0` and everything else (cache, router, eval) works unchanged. The mechanism is implemented in `aegis/providers.py::LocalLLMProvider` and unit-tested against a fake server in `tests/test_providers_http.py` (no network needed). For hosted models set `provider="openai"` and `AEGIS_API_KEY`. For real semantic-cache value on paraphrases (not just formatting variants), also set `embedder="st"` to use sentence-transformers.
-
-## Tests
+Run over real JSONL traces (OpenAI or ShareGPT format) with automatic local-server probing:
 
 ```bash
-python -m pytest -q      # unit + integration + end-to-end smoke
+pip install -e '.[embed]'                       # optional: sentence-transformers for real paraphrases
+export AEGIS_PROVIDER=local
+export AEGIS_LOCAL_BASE_URL=http://localhost:11434/v1
+bash scripts/real_run.sh data/sample_traces.jsonl
 ```
 
-## Research questions (see DESIGN.md §2)
-- **RQ1** — can offline *graph structure* of past trajectories predict, with no LLM call, which requests are cache/downroute-safe and which tool-calls are redundant, and does a learned representation beat a trivial baseline? (`aegis/miner.py::compare_methods`)
-- **RQ2** — how much cost/latency does safe-by-default caching + routing save, at what measured false-hit / mis-route cost?
-- **RQ3** — how much quality signal does a distilled CPU judge preserve vs human-style gold, and is it calibrated enough to gate caching?
+> **Apple Silicon (Ollama) tip:** Set `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=-1` so small and large models stay resident in unified memory without swap-reload delays. For hosted APIs, set `provider = "openai"` and `AEGIS_API_KEY`. See [docs/REAL_RUN.md](docs/REAL_RUN.md).
 
-## Repository layout
+---
 
+## Baseline Results (`v1`, Honest Snapshot)
+
+AEGIS never pools synthetic mechanism checks with headline metrics: **Tier-B** measures emergent Zipf repetition, **Tier-A** tests planted-signal recovery, and **Tier-C** stress-tests minimal pairs. Full tables, CIs, and threats to validity live in [docs/RESULTS.md](docs/RESULTS.md) and [docs/EVALUATION.md](docs/EVALUATION.md).
+
+| Metric | Tier-B (`--n 300 --seed 42`, Mock) | Tier-A (Mechanism) | What it actually proves (and where `v1` loses) |
+|---|---|---|---|
+| **Cost saved %** | **93.41%** `[90.51, 96.07]` | 35.52% | Driven by `0.79` synthetic Zipf duplication over a 20-intent bank. On real-shaped `data/sample_traces.jsonl`, natural duplication is **12.1%** and exact-cache savings are **10.6%**. |
+| **Cache hit-rate** | **0.9333** | 0.3562 | `0.79` exact + `0.1433` verifier-gated semantic (formatting variants). |
+| **False-hit rate** | **0.3333** `[0.15, 0.58]` | — | Tier-C adversarial worst-case (`n = 40` pairs): word-order swaps defeat the `v1` bag-of-tokens verifier. |
+| **Downroute quality Δ** | **0.2767** `[0.23, 0.33]` | 0.2586 | Honest quality loss of the `v1` heuristic router on `mock-small`. |
+| **Judge student-vs-gold κ** | **1.0** *(diagnostic)* | — | Mock lexical-separability check (`ECE = 0.1826`), not real-task RQ3 evidence. |
+| **Safety / Regressions** | **1.0** / **0/300** | P/R/F1 = 1.0 | Zero invariant violations; deterministic normalized-trajectory replay. |
+| **Latency** | p50 5 ms / p95 805 ms | — | End-to-end (misses pay 5 ms overhead); break-even hit-rate = **0.0063**. |
+| **RQ1 Node2Vec ablation** | Jaccard **0.6** (18/30 policies) | — | Static Node2Vec (`silhouette = 0.357`, `ARI = 0.546`) does **not** beat interpretable mining in `v1`. |
+
+These measured `v1` limits (word-order false hits, heuristic mis-routes, uncalibrated `ECE = 0.18`, mock-only quality grading, and static post-hoc mining) directly motivate the `v2` architecture in [docs/superpowers/specs/2026-12-28-aegis-design.md](docs/superpowers/specs/2026-12-28-aegis-design.md).
+
+---
+
+## CLI & Configuration
+
+```bash
+aegis bench   --n 300 --seed 42        # end-to-end Tier-A + Tier-B pipeline -> artifacts/
+aegis sweep   --n 200 --seeds 10       # multi-seed across-seed t-based 95% CIs
+aegis mock    --n 200 --db run.sqlite  # run workload into a SQLite trace store
+aegis mine    --db run.sqlite          # mine policies + print failure report
+aegis report  --kpis artifacts/kpis.json --out artifacts/report.html
+aegis gateway --port 8080              # OpenAI-compatible HTTP proxy (needs .[serve])
+aegis test                             # run test suite (needs .[dev])
 ```
-aegis/            core package (22 modules, numpy-only core)
-  schema, config, normalize, embeddings, ann, providers, store   # M1 + shared contract
-  cache, router, policy, gateway                                 # M2 runtime gateway
-  workload, mock_agent                                           # M0
-  miner                                                          # M3
-  eval_plane_a, eval_plane_b, judge, stats, gold, metrics        # M4
-  cli                                                            # entrypoints
-dashboard/        M5 self-contained HTML report generator
-tests/            unit + integration + end-to-end + honesty regression (137 tests)
-docs/             ARCHITECTURE / API / EVALUATION / RESULTS / ROADMAP / REPORT
-artifacts/        bench outputs (kpis.json, report.html, policies)  [gitignored]
-DESIGN.md  README.md  Makefile  Dockerfile  docker-compose.yml  aegis.toml
-pyproject.toml  requirements*.txt  LICENSE  CHANGELOG.md  CONTRIBUTING.md  .env.example
+
+Environment overrides (`AEGIS_PROVIDER`, `AEGIS_LOCAL_BASE_URL`, `AEGIS_BASE_URL`, `AEGIS_API_KEY`, `AEGIS_CACHE_STORE`, `AEGIS_REDIS_URL`, `AEGIS_ADMIN_TOKEN`) layer cleanly over [aegis.toml](aegis.toml). See [docs/API.md](docs/API.md) for HTTP endpoints (`/v1/chat/completions`, `/metrics`, `/stats`, `/admin/policies`) and Python APIs.
+
+---
+
+## Repository Layout
+
+```text
+aegis/              core Python package (22 modules, numpy-only core)
+  schema.py, store.py, config.py, normalize.py, embeddings.py, ann.py, providers.py
+  cache.py, router.py, policy.py, gateway.py          # M2 runtime gateway
+  workload.py, mock_agent.py                          # M0 deterministic agent + corpora
+  miner.py                                            # M3 trace-graph miner + RQ1 ablation
+  eval_plane_a.py, eval_plane_b.py, judge.py, stats.py, gold.py, metrics.py  # M4 eval
+  datasets.py, real_bench.py, report.py, cli.py       # real-trace runner + CLI
+dashboard/          M5 self-contained HTML dashboard renderer
+tests/              unit, integration, HTTP, and honesty regression tests (17 test files)
+scripts/            demo.sh & real_run.sh
+docs/               specs, evolution plan, architecture, API, evaluation, results, thesis
+data/               sample_traces.jsonl (30 real-shaped conversations)
 ```
 
-## Optional extras
-`pip install -e '.[serve]'` (HTTP gateway) · `'.[fast]'` (hnswlib ANN) · `'.[embed]'` (sentence-transformers) · `'.[cache]'` (redis) · `'.[graph]'` (networkx/node2vec for the learned M3 ablation). All are optional — the core is numpy-only.
+---
+
+## Documentation Map
+
+| Document | Purpose |
+|---|---|
+| [docs/superpowers/specs/2026-12-28-aegis-design.md](docs/superpowers/specs/2026-12-28-aegis-design.md) | **v2 Architecture & Research Spec** — ATP, Contrastive GER, Conformal Scoring, Gate-0 fixes, and benchmark protocol |
+| [docs/AEGIS_EVOLUTION_PLAN.md](docs/AEGIS_EVOLUTION_PLAN.md) | Code audit, MacBook Air / NVIDIA serving plan, and research roadmap |
+| [docs/AEGIS_TRAJECTORY_ENRICHMENT_MASTER_DESIGN.md](docs/AEGIS_TRAJECTORY_ENRICHMENT_MASTER_DESIGN.md) | Threat model, provenance isolation, and deterministic lesson-compiler spec |
+| [DESIGN.md](DESIGN.md) · [docs/superpowers/specs/2026-07-31-aegis-design.md](docs/superpowers/specs/2026-07-31-aegis-design.md) | Original `v1` design and adversarial council rationale |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/API.md](docs/API.md) | `v1` module map, canonical schema, HTTP/Python/CLI reference |
+| [docs/EVALUATION.md](docs/EVALUATION.md) · [docs/RESULTS.md](docs/RESULTS.md) | Statistical protocol, 3-tier corpus rules, and `v1` benchmark numbers |
+| [docs/REAL_RUN.md](docs/REAL_RUN.md) · [docs/ROADMAP.md](docs/ROADMAP.md) | Running on real traces + local models · `v1` status & trade-offs |
+| [docs/REPORT.md](docs/REPORT.md) | Capstone technical report |
+| [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) | Dev workflow & changelog |
+
+---
+
+## Optional Extras & License
+
+Install optional capabilities without bloating the core: `.[serve]` (FastAPI + uvicorn + httpx), `.[fast]` (hnswlib), `.[embed]` (sentence-transformers), `.[cache]` (Redis), `.[graph]` (NetworkX + Node2Vec), `.[dev]` (pytest + HTTP test client).
+
+Released under the [MIT License](LICENSE).
