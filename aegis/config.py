@@ -17,7 +17,31 @@ _ENV_OVERLAY = {
     "AEGIS_REDIS_URL": "redis_url",
     "AEGIS_LOCAL_BASE_URL": "local_base_url",
     "AEGIS_BASE_URL": "provider_base_url",
+    "AEGIS_SMALL_MODEL": "small_model",
+    "AEGIS_LARGE_MODEL": "large_model",
 }
+
+
+def _load_dotenv(path: str = ".env") -> None:
+    """Load KEY=VALUE pairs from a .env file; existing env vars win."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        else:
+            value = value.split(" #", 1)[0].strip()
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 def _coerce(name: str, value: Any, typ: type) -> Any:
@@ -90,6 +114,7 @@ class AegisConfig:
     @classmethod
     def load(cls, path: str | None = None) -> "AegisConfig":
         """Load from a TOML file if present, else return defaults."""
+        _load_dotenv()
         data: dict[str, Any] = {}
         if path:
             try:

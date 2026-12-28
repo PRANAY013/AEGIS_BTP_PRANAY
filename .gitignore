@@ -22,3 +22,11 @@ runs/
 .idea/
 .vscode/
 .pytest_cache/
+
+# reports and ppts 
+report_presentation_aftifacts/
+
+# local secrets
+.env
+.env.*
+!.env.example

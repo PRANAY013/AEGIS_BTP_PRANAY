@@ -65,6 +65,30 @@ def test_env_overlay_wins_over_toml(tmp_path, monkeypatch):
     assert cfg.provider_base_url == "https://api.example.com"
 
 
+def test_dotenv_is_loaded_without_overriding_env(tmp_path, monkeypatch):
+    for k in ("AEGIS_PROVIDER", "AEGIS_SMALL_MODEL", "AEGIS_LARGE_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    (tmp_path / ".env").write_text(
+        'AEGIS_PROVIDER=openai\n'
+        'AEGIS_SMALL_MODEL="openai/gpt-oss-20b"\n'
+        'AEGIS_LARGE_MODEL=openai/gpt-oss-120b  # inline comment\n'
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AEGIS_PROVIDER", "mock")
+    cfg = AegisConfig.load("")
+    assert cfg.provider == "mock"
+    assert cfg.small_model == "openai/gpt-oss-20b"
+    assert cfg.large_model == "openai/gpt-oss-120b"
+
+
+def test_env_overlay_models(monkeypatch):
+    monkeypatch.setenv("AEGIS_SMALL_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("AEGIS_LARGE_MODEL", "openai/gpt-oss-120b")
+    cfg = AegisConfig.load("")
+    assert cfg.small_model == "openai/gpt-oss-20b"
+    assert cfg.large_model == "openai/gpt-oss-120b"
+
+
 def test_env_overlay_applies_without_toml(monkeypatch):
     monkeypatch.setenv("AEGIS_CACHE_STORE", "redis")
     # no file given, but env should still overlay onto the defaults
