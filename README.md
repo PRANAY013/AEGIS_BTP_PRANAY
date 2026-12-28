@@ -5,8 +5,8 @@
 AEGIS is a local proxy that sits in front of an LLM agent and tries to make it cheaper and more reliable without calling any LLM itself. It does four jobs:
 1. Cache repeated requests (exact match + "close enough" semantic match with a safety check).
 2. Route easy calls to a small/local model and hard ones to a big model.
-3. Remember past agent runs as a graph and reuse the lessons (v2 goal).
-4. Predict from the current run so far whether it's about to fail/loop/waste a step (v2 goal).
+3. Remember past agent runs as a graph and reuse the lessons.
+4. Predict from the current run so far whether it's about to fail/loop/waste a step.
 
 --- 
 
