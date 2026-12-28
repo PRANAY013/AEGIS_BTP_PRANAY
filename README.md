@@ -1,6 +1,6 @@
 # AEGIS — Agent Efficiency, Graph-Intelligence & Scoring
 
-## **Local-First Artificial Cognitive Architecture for Agent Trajectory Prediction, Graph Experience Retrieval, and Calibrated Scoring — with zero autoregressive LLM calls in AEGIS's own runtime.**
+## **Local-First Artificial Cognitive Architecture for Agent Trajectory Prediction, Graph Experience Retrieval, and Calibrated Scoring.**
 
 AEGIS is a local proxy that sits in front of an LLM agent and tries to make it cheaper and more reliable without calling any LLM itself. It does four jobs:
 1. Cache repeated requests (exact match + "close enough" semantic match with a safety check).
