@@ -1,8 +1,14 @@
 # AEGIS — Agent Efficiency, Graph-Intelligence & Scoring
 
-**Toward a Local-First Artificial Cognitive Architecture for Agent Trajectory Prediction, Graph Experience Retrieval, and Calibrated Scoring — with zero autoregressive LLM calls in AEGIS's own runtime.**
+## **Local-First Artificial Cognitive Architecture for Agent Trajectory Prediction, Graph Experience Retrieval, and Calibrated Scoring — with zero autoregressive LLM calls in AEGIS's own runtime.**
 
----
+AEGIS is a local proxy that sits in front of an LLM agent and tries to make it cheaper and more reliable without calling any LLM itself. It does four jobs:
+1. Cache repeated requests (exact match + "close enough" semantic match with a safety check).
+2. Route easy calls to a small/local model and hard ones to a big model.
+3. Remember past agent runs as a graph and reuse the lessons (v2 goal).
+4. Predict from the current run so far whether it's about to fail/loop/waste a step (v2 goal).
+
+--- 
 
 ## The Core Idea
 
@@ -102,25 +108,6 @@ bash scripts/real_run.sh data/sample_traces.jsonl
 ```
 
 > **Apple Silicon (Ollama) tip:** Set `OLLAMA_MAX_LOADED_MODELS=2` and `OLLAMA_KEEP_ALIVE=-1` so small and large models stay resident in unified memory without swap-reload delays. For hosted APIs, set `provider = "openai"` and `AEGIS_API_KEY`. See [docs/REAL_RUN.md](docs/REAL_RUN.md).
-
----
-
-## Baseline Results (`v1`, Honest Snapshot)
-
-AEGIS never pools synthetic mechanism checks with headline metrics: **Tier-B** measures emergent Zipf repetition, **Tier-A** tests planted-signal recovery, and **Tier-C** stress-tests minimal pairs. Full tables, CIs, and threats to validity live in [docs/RESULTS.md](docs/RESULTS.md) and [docs/EVALUATION.md](docs/EVALUATION.md).
-
-| Metric | Tier-B (`--n 300 --seed 42`, Mock) | Tier-A (Mechanism) | What it actually proves (and where `v1` loses) |
-|---|---|---|---|
-| **Cost saved %** | **93.41%** `[90.51, 96.07]` | 35.52% | Driven by `0.79` synthetic Zipf duplication over a 20-intent bank. On real-shaped `data/sample_traces.jsonl`, natural duplication is **12.1%** and exact-cache savings are **10.6%**. |
-| **Cache hit-rate** | **0.9333** | 0.3562 | `0.79` exact + `0.1433` verifier-gated semantic (formatting variants). |
-| **False-hit rate** | **0.3333** `[0.15, 0.58]` | — | Tier-C adversarial worst-case (`n = 40` pairs): word-order swaps defeat the `v1` bag-of-tokens verifier. |
-| **Downroute quality Δ** | **0.2767** `[0.23, 0.33]` | 0.2586 | Honest quality loss of the `v1` heuristic router on `mock-small`. |
-| **Judge student-vs-gold κ** | **1.0** *(diagnostic)* | — | Mock lexical-separability check (`ECE = 0.1826`), not real-task RQ3 evidence. |
-| **Safety / Regressions** | **1.0** / **0/300** | P/R/F1 = 1.0 | Zero invariant violations; deterministic normalized-trajectory replay. |
-| **Latency** | p50 5 ms / p95 805 ms | — | End-to-end (misses pay 5 ms overhead); break-even hit-rate = **0.0063**. |
-| **RQ1 Node2Vec ablation** | Jaccard **0.6** (18/30 policies) | — | Static Node2Vec (`silhouette = 0.357`, `ARI = 0.546`) does **not** beat interpretable mining in `v1`. |
-
-These measured `v1` limits (word-order false hits, heuristic mis-routes, uncalibrated `ECE = 0.18`, mock-only quality grading, and static post-hoc mining) directly motivate the `v2` architecture in [docs/superpowers/specs/2026-12-28-aegis-design.md](docs/superpowers/specs/2026-12-28-aegis-design.md).
 
 ---
 
