@@ -56,6 +56,37 @@ embeddings the semantic cache can capture paraphrase-level near-duplicates (not 
 formatting variants), and with a real model the cost/latency numbers are **measured,
 not modelled**.
 
+## 3b. Hosted API (Groq free tier) and live checks
+
+Put credentials in the repo-root `.env` (gitignored; existing shell env vars win):
+
+```dotenv
+AEGIS_PROVIDER=openai
+AEGIS_BASE_URL=https://api.groq.com/openai/v1
+AEGIS_API_KEY=gsk_...
+AEGIS_SMALL_MODEL=openai/gpt-oss-20b
+AEGIS_LARGE_MODEL=openai/gpt-oss-120b
+```
+
+Smoke-test the provider + gateway without running a full corpus:
+
+```bash
+python scripts/live_check.py
+```
+
+Check small/large generation, multi-turn context, tool_calls, JSON mode, and an
+exact-cache hit through the gateway. For a full real-provider benchmark on a
+labelled corpus (each line needs an `expected` answer for `ExactMatchOracle`):
+
+```bash
+python -m aegis.real_bench --traces data/live_eval.jsonl --out artifacts/live \
+  --embedder hashing --oracle exact --strict
+# or via the shell wrapper (reads AEGIS_PROVIDER from .env):
+bash scripts/real_run.sh --strict --oracle exact data/live_eval.jsonl artifacts/live
+```
+
+A non-mock provider without an explicit oracle fails before any model call.
+
 ## 4. What this does and does not claim
 
 | Run | Corpus | Model | Embedder | Numbers mean |

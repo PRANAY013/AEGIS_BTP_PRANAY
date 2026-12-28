@@ -20,6 +20,7 @@ _ENV_OVERLAY = {
     "AEGIS_SMALL_MODEL": "small_model",
     "AEGIS_LARGE_MODEL": "large_model",
     "AEGIS_NAMESPACE": "namespace",
+    "AEGIS_EMBEDDER": "embedder",
     "AEGIS_ALLOW_INSECURE_LOCAL_ADMIN": "allow_insecure_local_admin",
 }
 

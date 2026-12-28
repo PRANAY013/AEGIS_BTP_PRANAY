@@ -1,0 +1,10 @@
+{"messages": [{"role": "user", "content": "What is 2 + 2? Reply with only the number."}], "expected": "4"}
+{"messages": [{"role": "user", "content": "What is 3 * 3? Reply with only the number."}], "expected": "9"}
+{"messages": [{"role": "user", "content": "What is the capital of France? Reply with only the city name."}], "expected": "Paris"}
+{"messages": [{"role": "user", "content": "What is the chemical symbol for water? Reply with only the formula."}], "expected": "H2O"}
+{"messages": [{"role": "user", "content": "What is 10 - 7? Reply with only the number."}], "expected": "3"}
+{"messages": [{"role": "user", "content": "What is 2 + 2? Reply with only the number."}], "expected": "4"}
+{"messages": [{"role": "user", "content": "How many days are in a week? Reply with only the number."}], "expected": "7"}
+{"messages": [{"role": "user", "content": "What is the largest planet in our solar system? Reply with only the name."}], "expected": "Jupiter"}
+{"messages": [{"role": "user", "content": "What is the capital of France? Reply with only the city name."}], "expected": "Paris"}
+{"messages": [{"role": "system", "content": "Answer with only the number."}, {"role": "user", "content": "Add one to 41. Reply with only the number."}], "expected": "42"}

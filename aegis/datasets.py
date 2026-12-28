@@ -82,7 +82,10 @@ def _turns_from_record(obj: dict) -> list[dict]:
       * ShareGPT:     ``{"conversations": [{"from", "value"}, ...]}``
     Each returned turn is ``{"prompt": str, "messages": [...]}`` where
     ``messages`` is the full prefix up to and including that user turn (system,
-    assistant, tool history preserved). Returns [] if unusable.
+    assistant, tool history preserved). Optional evaluation labels on the record
+    (``expected``/``expected_answers``) are propagated onto the corresponding
+    turn(s) so exact-match oracles can grade real-provider runs. Returns [] if
+    unusable.
     """
     raw: list[dict] = []
     if isinstance(obj.get("messages"), list):
@@ -114,6 +117,21 @@ def _turns_from_record(obj: dict) -> list[dict]:
                     "prompt": text,
                     "messages": [dict(h) for h in history],
                 })
+
+    if turns:
+        expected_answers = obj.get("expected_answers")
+        expected = obj.get("expected")
+        if isinstance(expected_answers, list) and len(expected_answers) == len(turns):
+            for turn, value in zip(turns, expected_answers):
+                if value is not None:
+                    turn["expected"] = str(value)
+        elif isinstance(expected, list) and len(expected) == len(turns):
+            for turn, value in zip(turns, expected):
+                if value is not None:
+                    turn["expected"] = str(value)
+        elif isinstance(expected, (str, int, float)) and not isinstance(expected, bool):
+            # Record-level expected answer belongs to the final user turn.
+            turns[-1]["expected"] = str(expected)
     return turns
 
 
@@ -134,8 +152,11 @@ def _real_scenario(index: int, turns: list[dict] | list[str]) -> Scenario:
         if isinstance(turn, str):
             steps.append({"type": "llm", "prompt": turn})
         else:
-            steps.append({"type": "llm", "prompt": turn["prompt"],
-                          "messages": turn["messages"]})
+            step = {"type": "llm", "prompt": turn["prompt"],
+                    "messages": turn["messages"]}
+            if turn.get("expected") is not None:
+                step["expected"] = turn["expected"]
+            steps.append(step)
     labels = {
         # Same shape the mock generator uses, but everything held-out is empty:
         # nothing is planted, so mechanism scoring reports no injected failures
@@ -169,10 +190,13 @@ def llm_items(scenarios) -> list[dict]:
             messages = step.get("messages")
             if not isinstance(messages, list) or not messages:
                 messages = [{"role": "user", "content": step["prompt"]}]
-            out.append({
+            item = {
                 "prompt": step["prompt"],
                 "messages": [dict(m) for m in messages if isinstance(m, dict)],
-            })
+            }
+            if step.get("expected") is not None:
+                item["expected"] = step["expected"]
+            out.append(item)
     return out
 
 

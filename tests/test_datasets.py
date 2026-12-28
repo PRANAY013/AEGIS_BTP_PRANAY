@@ -127,6 +127,63 @@ def test_multi_turn_history_preserved_per_turn(tmp_path):
     assert sg[0]["content"] == "sg sys" and sg[2]["content"] == "g1"
 
 
+def test_expected_labels_propagated_for_oracles(tmp_path):
+    p = tmp_path / "labeled.jsonl"
+    p.write_text(
+        '{"messages": [{"role": "user", "content": "2+2?"}], "expected": "4"}\n'
+        '{"messages": [{"role": "user", "content": "q1"},'
+        ' {"role": "assistant", "content": "a1"},'
+        ' {"role": "user", "content": "q2"}],'
+        ' "expected_answers": ["1", "2"]}\n'
+    )
+    items = llm_items(load_trace_corpus(str(p)))
+    assert [it.get("expected") for it in items] == ["4", "1", "2"]
+
+
+def test_run_corpus_bench_fails_before_calls_without_oracle(tmp_path):
+    scenarios = load_trace_corpus(_SAMPLE)
+    cfg = dataclasses.replace(
+        AegisConfig.load("does-not-exist.toml"), provider="local", seed=1,
+    )
+    out = tmp_path / "never-created"
+    with pytest.raises(RuntimeError, match="explicit TaskOracle"):
+        real_bench.run_corpus_bench(scenarios, cfg, str(out))
+    assert not out.exists()
+
+
+def test_exact_oracle_rejects_unlabeled_items_before_calls(tmp_path):
+    from aegis.eval_plane_b import ExactMatchOracle
+
+    scenarios = load_trace_corpus(_SAMPLE)
+    cfg = dataclasses.replace(
+        AegisConfig.load("does-not-exist.toml"), provider="local", seed=1,
+    )
+    out = tmp_path / "never-created"
+    with pytest.raises(RuntimeError, match="expected"):
+        real_bench.run_corpus_bench(
+            scenarios, cfg, str(out), oracle=ExactMatchOracle()
+        )
+    assert not out.exists()
+
+
+def test_run_corpus_bench_accepts_explicit_oracle_offline(tmp_path):
+    from aegis.eval_plane_b import ExactMatchOracle
+
+    scenarios = load_trace_corpus(_SAMPLE)
+    cfg = dataclasses.replace(
+        AegisConfig.load("does-not-exist.toml"),
+        provider="mock", embedder="hashing", seed=1,
+    )
+    for sc in scenarios:
+        for step in sc.steps:
+            if step.get("type") == "llm":
+                step["expected"] = "x"
+    bundle = real_bench.run_corpus_bench(
+        scenarios, cfg, str(tmp_path / "oracle"), oracle=ExactMatchOracle()
+    )
+    assert bundle["kpis"]["headline"]["downroute_quality_delta"]["n"] > 0
+
+
 def test_run_corpus_bench_passes_structured_messages_to_quality(tmp_path, monkeypatch):
     scenarios = load_trace_corpus(_SAMPLE)
     cfg = dataclasses.replace(
@@ -217,6 +274,7 @@ def test_real_run_script_strict_exits_nonzero_when_unreachable(tmp_path):
     script = os.path.join(_REPO_ROOT, "scripts", "real_run.sh")
     env = dict(os.environ)
     env["AEGIS_LOCAL_BASE_URL"] = "http://127.0.0.1:1/v1"
+    env["AEGIS_PROVIDER"] = "local"  # isolate from any developer .env
     proc = subprocess.run(
         ["bash", script, "--strict", _SAMPLE, str(tmp_path / "out")],
         cwd=_REPO_ROOT, env=env, capture_output=True, text=True, timeout=20,

@@ -38,13 +38,13 @@ from .eval_plane_a import (
     replay_decision_layer,
     safety_invariants,
 )
-from .eval_plane_b import quality_eval
+from .eval_plane_b import ExactMatchOracle, quality_eval
 from .gateway import Gateway
 from .metrics import compute_kpis
 from . import miner
 from .mock_agent import MockAgent, run_workload
 from .policy import PolicyEngine, load_policies
-from .providers import ChatRequest, get_provider
+from .providers import ChatRequest, ProviderError, get_provider
 from .report import render_report
 from .schema import ROUTE_LARGE
 from .store import TraceStore
@@ -78,6 +78,25 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
     :class:`~aegis.eval_plane_b.TaskOracle` (quality grading never silently
     falls back to mock markers).
     """
+    # Fail BEFORE spending any real-model calls: a real provider must have an
+    # explicit oracle, and ExactMatchOracle needs labels on every item.
+    if getattr(config, "provider", "mock") != "mock" and oracle is None:
+        raise RuntimeError(
+            f"run_corpus_bench requires an explicit TaskOracle for provider "
+            f"{getattr(config, 'provider', None)!r} (e.g. --oracle exact on a "
+            "labelled corpus)"
+        )
+    quality_items = llm_items(scenarios)
+    if isinstance(oracle, ExactMatchOracle):
+        missing = [i for i, it in enumerate(quality_items)
+                   if it.get("expected") is None and it.get("answer") is None]
+        if missing:
+            raise RuntimeError(
+                f"ExactMatchOracle requires an 'expected' label on every item; "
+                f"missing on {len(missing)}/{len(quality_items)} items "
+                f"(first index {missing[0]})"
+            )
+
     os.makedirs(out_dir, exist_ok=True)
     stats = corpus_stats(scenarios)
     dup_rate = stats["natural_duplication_rate"]
@@ -120,7 +139,7 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
     safety = safety_invariants(treat_store)
     # Pass full multi-turn message items (not isolated prompt strings) so the
     # quality models see the same context as the gateway workload.
-    quality = quality_eval(llm_items(scenarios), cfg, oracle=oracle)
+    quality = quality_eval(quality_items, cfg, oracle=oracle)
 
     gw_metrics = dict(gw_treat.metrics())
     # false_hit is None on purpose: real traces carry no same-answer labels, so a
@@ -209,6 +228,9 @@ def main(argv=None) -> int:
     parser.add_argument("--strict", action="store_true",
                         help="fail non-zero if the real model provider is unreachable "
                              "(never fall back to mock)")
+    parser.add_argument("--oracle", choices=["exact"], default=None,
+                        help="grading oracle for real-provider quality_eval; 'exact' "
+                             "requires an 'expected' label per llm item")
     args = parser.parse_args(argv)
 
     cfg = AegisConfig.load(args.config)
@@ -221,6 +243,12 @@ def main(argv=None) -> int:
         overrides["seed"] = args.seed
     if overrides:
         cfg = dataclasses.replace(cfg, **overrides)
+
+    if cfg.provider != "mock" and args.oracle is None:
+        print(f"[real_bench] provider {cfg.provider!r} requires --oracle (e.g. "
+              "--oracle exact with 'expected' labels in the trace file)",
+              file=sys.stderr)
+        return 2
 
     if args.strict:
         if cfg.provider == "mock":
@@ -247,9 +275,10 @@ def main(argv=None) -> int:
           f"(offline default: mock + hashing)")
     print(f"[real_bench] running Tier B-real pipeline -> {args.out}")
 
+    oracle = ExactMatchOracle() if args.oracle == "exact" else None
     try:
-        bundle = run_corpus_bench(scenarios, cfg, args.out)
-    except RuntimeError as exc:
+        bundle = run_corpus_bench(scenarios, cfg, args.out, oracle=oracle)
+    except (RuntimeError, ProviderError, ValueError) as exc:
         print(f"[real_bench] error: {exc}", file=sys.stderr)
         return 1
 

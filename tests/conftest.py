@@ -7,13 +7,42 @@ the ``request_fingerprint`` the miner keys on — exactly as the real gateway do
 """
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from typing import Optional
 
+import pytest
+
 from aegis.normalize import request_fingerprint
 from aegis.providers import ChatResponse, canonical_answer
 from aegis.schema import KIND_LLM, Span, new_id
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_REPO_DOTENV = os.path.join(_REPO_ROOT, ".env")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_aegis_env(monkeypatch):
+    """Keep tests hermetic even when a developer has a real ``.env`` in repo root.
+
+    Clears AEGIS_* env vars and skips loading the repo-root ``.env`` (a test that
+    exercises dotenv loading writes its own ``.env`` in ``tmp_path`` and chdirs
+    there, which still works).
+    """
+    for key in list(os.environ):
+        if key.startswith("AEGIS_"):
+            monkeypatch.delenv(key, raising=False)
+    import aegis.config as config_mod
+
+    real_load = config_mod._load_dotenv
+
+    def _load_dotenv_without_repo_file(path: str = ".env") -> None:
+        if os.path.abspath(path) == _REPO_DOTENV:
+            return
+        real_load(path)
+
+    monkeypatch.setattr(config_mod, "_load_dotenv", _load_dotenv_without_repo_file)
 
 
 @dataclass
