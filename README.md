@@ -33,6 +33,8 @@ Instead of adding another LLM to supervise the agent, AEGIS sits in front of any
 | **Experience Memory** | Exact/semantic response reuse only (`cache-eligible`) | **Contrastive Graph Experience Retrieval (`GER`)** with strict temporal/task-ID isolation, `previously_enriched == False` guard, and `<= 96`-token deterministic lessons |
 | **Scoring & Evaluation (`M4`)** | Plane A counterfactual cache replay + Plane B adversarial false-hit check + numpy `DistilledJudge` + paired bootstrap & Holm–Bonferroni | Two-stage Heuristic + quantized NLI cache verifier, temperature-scaled split conformal risk gating (`ECE < 0.05`), and pluggable execution `TaskOracle`s (BFCL / EvalPlus) |
 
+**Current step (2026-12-29):** **Gate-0 (M1) done** — cache-key/route isolation, tool/param passthrough, fail-loud upstream errors, multi-turn context, `TaskOracle`, grouped judge splits, clustered bootstrap, full Holm family, raw Wilson counts, and no silent fallbacks. The **live Groq** path, a small **tool-calling agent** (`ToolLoopAgent`), and the **BFCL v3** direct-vs-AEGIS smoke harness work (see [docs/AGENT_AND_BFCL.md](docs/AGENT_AND_BFCL.md) and [docs/STATUS_AUDIT.md](docs/STATUS_AUDIT.md)). **M2/M3/M4 from the v2 spec are not implemented yet**: dual serving, `/health` + `/v1/models`, schema v2, ATP predictor, GER experience store, NLI verifier, conformal scoring, and ≥10-seed real-benchmark ablations.
+
 ---
 
 ## System Architecture
@@ -123,6 +125,14 @@ aegis gateway --port 8080              # OpenAI-compatible HTTP proxy (needs .[s
 aegis test                             # run test suite (needs .[dev])
 ```
 
+Live Groq + tool-agent + BFCL v3 smoke checks (credentials in gitignored `.env`):
+```bash
+make live-check                        # 6/6 provider + gateway checks
+make tool-agent                        # real calculator tool call through AEGIS
+make live-bench                        # strict labelled real-provider benchmark
+make bfcl-register && make bfcl-direct # BFCL v3 direct baseline (isolated venv)
+```
+
 Environment overrides (`AEGIS_PROVIDER`, `AEGIS_LOCAL_BASE_URL`, `AEGIS_BASE_URL`, `AEGIS_API_KEY`, `AEGIS_CACHE_STORE`, `AEGIS_REDIS_URL`, `AEGIS_ADMIN_TOKEN`) layer cleanly over [aegis.toml](aegis.toml). See [docs/API.md](docs/API.md) for HTTP endpoints (`/v1/chat/completions`, `/metrics`, `/stats`, `/admin/policies`) and Python APIs.
 
 ---
@@ -130,18 +140,20 @@ Environment overrides (`AEGIS_PROVIDER`, `AEGIS_LOCAL_BASE_URL`, `AEGIS_BASE_URL
 ## Repository Layout
 
 ```text
-aegis/              core Python package (22 modules, numpy-only core)
+aegis/              core Python package (numpy-only core)
   schema.py, store.py, config.py, normalize.py, embeddings.py, ann.py, providers.py
   cache.py, router.py, policy.py, gateway.py          # M2 runtime gateway
   workload.py, mock_agent.py                          # M0 deterministic agent + corpora
+  tools.py, tool_agent.py                             # simple local tools + tool-calling loop
   miner.py                                            # M3 trace-graph miner + RQ1 ablation
   eval_plane_a.py, eval_plane_b.py, judge.py, stats.py, gold.py, metrics.py  # M4 eval
   datasets.py, real_bench.py, report.py, cli.py       # real-trace runner + CLI
+benchmarks/bfcl/    BFCL v3 adapter + isolated venv requirements
 dashboard/          M5 self-contained HTML dashboard renderer
-tests/              unit, integration, HTTP, and honesty regression tests (17 test files)
-scripts/            demo.sh & real_run.sh
-docs/               specs, evolution plan, architecture, API, evaluation, results, thesis
-data/               sample_traces.jsonl (30 real-shaped conversations)
+tests/              unit, integration, HTTP, and honesty regression tests (19 test files)
+scripts/            demo.sh, real_run.sh, live_check.py, tool_agent_live.py
+docs/               specs, status audit, evolution plan, architecture, API, evaluation, results
+data/               sample_traces.jsonl (30 real-shaped), live_eval.jsonl (10 labelled)
 ```
 
 ---
@@ -157,6 +169,7 @@ data/               sample_traces.jsonl (30 real-shaped conversations)
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/API.md](docs/API.md) | `v1` module map, canonical schema, HTTP/Python/CLI reference |
 | [docs/EVALUATION.md](docs/EVALUATION.md) · [docs/RESULTS.md](docs/RESULTS.md) | Statistical protocol, 3-tier corpus rules, and `v1` benchmark numbers |
 | [docs/REAL_RUN.md](docs/REAL_RUN.md) · [docs/ROADMAP.md](docs/ROADMAP.md) | Running on real traces + local models · `v1` status & trade-offs |
+| [docs/AGENT_AND_BFCL.md](docs/AGENT_AND_BFCL.md) · [docs/STATUS_AUDIT.md](docs/STATUS_AUDIT.md) | Simple tool agent + BFCL v3 choices · evidence-based status audit |
 | [docs/REPORT.md](docs/REPORT.md) | Capstone technical report |
 | [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) | Dev workflow & changelog |
 

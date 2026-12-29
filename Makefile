@@ -1,10 +1,14 @@
 # AEGIS — common tasks. Run `make help` for the list.
 PY ?= python3
+CONFIG ?= aegis.toml
 N  ?= 300
 SEED ?= 42
+BFCL_PY ?= benchmarks/bfcl/.venv/bin/python
+BFCL_MODEL ?= groq-openai-gpt-oss-120b
+BFCL_LIMIT ?= 2
 
 .DEFAULT_GOAL := help
-.PHONY: help install install-dev install-all test bench sweep demo mine gateway report lint clean docker-build docker-bench
+.PHONY: help install install-dev install-all test bench sweep demo mine gateway report lint clean docker-build docker-bench live-check tool-agent live-bench bfcl-register bfcl-direct
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -35,7 +39,25 @@ mine:  ## Mine policies from a trace db (DB=aegis.sqlite)
 	$(PY) -m aegis.cli mine --db $(or $(DB),aegis.sqlite)
 
 gateway:  ## Serve the OpenAI-compatible gateway on :8080 (needs serve extra)
-	$(PY) -m aegis.cli gateway --port 8080
+	$(PY) -m aegis.cli --config $(CONFIG) gateway --host 127.0.0.1 --port 8080
+
+live-check:  ## Smoke-check the configured real provider + gateway (needs .env)
+	$(PY) scripts/live_check.py
+
+tool-agent:  ## Run the simple tool-calling agent through AEGIS on the real provider
+	$(PY) scripts/tool_agent_live.py
+
+live-bench:  ## Strict labelled real-provider benchmark (needs .env + --oracle)
+	bash scripts/real_run.sh --strict --oracle exact data/live_eval.jsonl artifacts/live
+
+bfcl-register:  ## List BFCL v3 direct/AEGIS model IDs (needs benchmarks/bfcl/.venv)
+	BFCL_PROJECT_ROOT="$(PWD)/artifacts/bfcl_direct" $(BFCL_PY) benchmarks/bfcl/aegis_bfcl.py register
+
+bfcl-direct:  ## Tiny BFCL v3 direct-Groq smoke (BFCL_LIMIT=$(BFCL_LIMIT))
+	BFCL_PROJECT_ROOT="$(PWD)/artifacts/bfcl_direct" $(BFCL_PY) benchmarks/bfcl/aegis_bfcl.py generate \
+	  --model $(BFCL_MODEL)-direct-FC --test-category simple --limit $(BFCL_LIMIT) --allow-overwrite
+	BFCL_PROJECT_ROOT="$(PWD)/artifacts/bfcl_direct" $(BFCL_PY) benchmarks/bfcl/aegis_bfcl.py evaluate \
+	  --model $(BFCL_MODEL)-direct-FC --test-category simple
 
 report:  ## Re-render the HTML dashboard from artifacts/kpis.json
 	$(PY) -m aegis.cli report --kpis artifacts/kpis.json --out artifacts/report.html

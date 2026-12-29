@@ -86,6 +86,20 @@ bash scripts/real_run.sh --strict --oracle exact data/live_eval.jsonl artifacts/
 ```
 
 A non-mock provider without an explicit oracle fails before any model call.
+Groq free tier can return `429 Too Many Requests` under bursty use; `--strict` fails
+loud in that case instead of silently falling back to mock.
+
+### 3c. Tool agent and BFCL v3 smoke paths
+
+```bash
+make live-check     # provider + gateway smoke (6 checks)
+make tool-agent     # real calculator tool call through AEGIS Gateway
+make bfcl-register  # list BFCL v3 direct/AEGIS model IDs
+make bfcl-direct    # tiny direct-Groq BFCL smoke
+```
+
+The AEGIS-proxied BFCL arm and the direct-vs-AEGIS comparison are documented in
+[AGENT_AND_BFCL.md](AGENT_AND_BFCL.md) and [benchmarks/bfcl/README.md](../benchmarks/bfcl/README.md).
 
 ## 4. What this does and does not claim
 

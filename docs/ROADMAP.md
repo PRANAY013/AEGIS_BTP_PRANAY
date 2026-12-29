@@ -9,8 +9,12 @@ unless it moves a §12 headline metric or is required for correctness/safety."
 
 ## Done / complete
 
-All six modules are built, wired, and tested — 137 tests, all offline and
-deterministic; hardened through five independent adversarial-review passes.
+All six v1 modules are built, wired, and tested — 188 tests pass (1 skipped), all
+offline and deterministic; hardened through five independent adversarial-review passes.
+Gate-0 correctness/hygiene from the v2 spec is complete, and live Groq + simple tool
+agent + BFCL v3 smoke paths are working; see [STATUS_AUDIT.md](STATUS_AUDIT.md) for
+what is still missing (M2/M3/M4 v2 pillars) and [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md)
+for the new live paths.
 
 | Area | Status |
 |---|---|

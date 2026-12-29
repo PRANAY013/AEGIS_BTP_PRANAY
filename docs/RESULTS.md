@@ -1,4 +1,12 @@
-# AEGIS — Results
+# AEGIS — Results (legacy v1 mock reference)
+
+> **Status (2026-12-29):** The numbers below are **offline MockProvider mechanism
+> results** from v1 and are **not** real-world efficiency claims. They are retained
+> for reproducibility only. Note that `artifacts/kpis.json` on disk is overwritten by
+> `make bench` (its default `n=300, seed=42` matches this table only when mock models
+> `mock-small`/`mock-large` are unpolluted by `.env`). For the current evidence-based
+> status, real Groq checks, and BFCL v3 smoke results, see
+> [STATUS_AUDIT.md](STATUS_AUDIT.md) and [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md).
 
 Real numbers from a single deterministic run. Every figure below is copied verbatim
 from `artifacts/kpis.json`; nothing is illustrative. Read [EVALUATION.md](EVALUATION.md)

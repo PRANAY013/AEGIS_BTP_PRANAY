@@ -11,7 +11,7 @@ Runs BFCL v3 against:
 ```bash
 cd /Users/pranay/Pranay/DTU/BTP_Pranay
 uv venv benchmarks/bfcl/.venv --python 3.11
-uv pip install --python benchmarks/bfcl/.venv/bin/python "bfcl-eval==2025.6.8"
+uv pip install --python benchmarks/bfcl/.venv/bin/python -r benchmarks/bfcl/requirements.txt
 ```
 
 ## Run a tiny smoke subset (Groq)

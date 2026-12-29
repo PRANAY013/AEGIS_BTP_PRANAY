@@ -310,6 +310,6 @@ Also read directly (not config fields):
 | Env var | Applies | Effect |
 |---|---|---|
 | `AEGIS_API_KEY` | hosted provider | bearer token (empty ⇒ no auth header) |
-| `AEGIS_ADMIN_TOKEN` | gateway `POST /admin/policies` | when set, requires `Authorization: Bearer <token>` (else 401); unset ⇒ open + warning |
+| `AEGIS_ADMIN_TOKEN` | gateway `POST /admin/policies` | when set, requires `Authorization: Bearer <token>` (else 401); unset ⇒ 401 unless `AEGIS_ALLOW_INSECURE_LOCAL_ADMIN=true` |
 
 Local/hosted providers speak the OpenAI `/v1/chat/completions` shape; `LocalLLMProvider` requires no key and reports `cost = 0.0` (the negligible-runtime-cost path AEGIS is built around).

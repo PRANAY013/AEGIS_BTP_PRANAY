@@ -221,10 +221,26 @@ def _run_corpus(cfg, scenarios, out, label, false_hit, judge):
     return fragment, treat_store
 
 
+def _offline_mock_config(config_path: str | None, seed: int) -> AegisConfig:
+    """Config for the synthetic Tier-A/B benchmark (MockAgent + MockOracle).
+
+    The synthetic corpora and their ground truth are defined by MockProvider
+    (`mock-small` degrades on hard prompts). A real provider / real model names
+    from `.env` must never leak into this offline path.
+    """
+    return dataclasses.replace(
+        AegisConfig.load(config_path),
+        provider="mock",
+        small_model="mock-small",
+        large_model="mock-large",
+        seed=seed,
+    )
+
+
 def cmd_bench(args) -> int:
     from .gold import load_gold
 
-    cfg = dataclasses.replace(AegisConfig.load(args.config), seed=args.seed)
+    cfg = _offline_mock_config(args.config, args.seed)
     os.makedirs(args.out, exist_ok=True)
 
     print(f"[1/5] generating corpora: Tier-A (mechanism, n={args.n}) + Tier-B (realistic, n={args.n})")
@@ -321,7 +337,7 @@ def cmd_sweep(args) -> int:
 
     import numpy as np
 
-    cfg = AegisConfig.load(args.config)
+    cfg = _offline_mock_config(args.config, args.seed)
     os.makedirs(args.out, exist_ok=True)
     seeds = list(range(args.seed, args.seed + args.seeds))
     cost, hit, fh, dq = [], [], [], []

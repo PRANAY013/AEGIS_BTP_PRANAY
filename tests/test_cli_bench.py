@@ -41,6 +41,20 @@ def test_bench_end_to_end(tmp_path):
     assert "false_hit_rate" in kpis["headline"]
 
 
+def test_bench_ignores_real_provider_from_env(tmp_path, monkeypatch):
+    """Synthetic bench pinning must survive a developer's hosted .env overlay."""
+    monkeypatch.setenv("AEGIS_PROVIDER", "openai")
+    monkeypatch.setenv("AEGIS_SMALL_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("AEGIS_LARGE_MODEL", "openai/gpt-oss-120b")
+    out = str(tmp_path / "artifacts")
+    rc = main(["bench", "--n", "40", "--seed", "42", "--out", out])
+    assert rc == 0
+    bundle = json.load(open(os.path.join(out, "kpis.json")))
+    # MockProvider degrades hard prompts only for 'mock-small'; a leaked real
+    # model name would silently produce a vacuous 0.0 quality delta.
+    assert bundle["kpis"]["headline"]["downroute_quality_delta"]["value"] > 0.0
+
+
 def test_bench_is_reproducible(tmp_path):
     """Same seed -> identical headline cost-saved (determinism guarantee)."""
     a = str(tmp_path / "a"); b = str(tmp_path / "b")
