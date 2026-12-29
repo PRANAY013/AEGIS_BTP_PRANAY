@@ -47,14 +47,131 @@ def test_local_llm_provider_is_free():
     assert r.cost == 0.0  # local model -> negligible runtime cost
 
 
-def test_http_error_propagates_to_caller():
+def test_http_error_propagates_to_caller_after_bounded_retries():
+    calls = []
+    sleeps = []
+
     def boom(request):
+        calls.append(1)
         return httpx.Response(500, json={"error": "down"})
 
     c = httpx.Client(base_url="http://x/v1", transport=httpx.MockTransport(boom))
-    p = OpenAICompatibleProvider(base_url="http://x/v1", client=c)
+    p = OpenAICompatibleProvider(
+        base_url="http://x/v1", client=c, max_retries=2,
+        retry_backoff_s=0.1, sleep=sleeps.append, rand=lambda: 0.0,
+    )
     with pytest.raises(httpx.HTTPStatusError):
         p.complete(ChatRequest(model="m", messages=[{"role": "user", "content": "q"}]))
+    assert len(calls) == 3  # 1 initial + 2 bounded retries
+    assert len(sleeps) == 2
+
+
+def test_429_retry_then_success_uses_jittered_backoff():
+    calls = []
+    sleeps = []
+
+    def flaky(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": "rate limited"})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        })
+
+    c = httpx.Client(base_url="http://x/v1", transport=httpx.MockTransport(flaky))
+    p = OpenAICompatibleProvider(
+        base_url="http://x/v1", client=c, max_retries=3,
+        retry_backoff_s=0.5, sleep=sleeps.append, rand=lambda: 1.0,
+    )
+    r = p.complete(ChatRequest(model="m", messages=[{"role": "user", "content": "q"}]))
+    assert r.text == "ok"
+    assert len(calls) == 2
+    assert len(sleeps) == 1 and 0.0 < sleeps[0] <= 0.5
+
+
+def test_4xx_other_than_429_is_not_retried():
+    calls = []
+
+    def bad_request(request):
+        calls.append(1)
+        return httpx.Response(400, json={"error": "bad"})
+
+    c = httpx.Client(base_url="http://x/v1", transport=httpx.MockTransport(bad_request))
+    sleeps = []
+    p = OpenAICompatibleProvider(
+        base_url="http://x/v1", client=c, max_retries=3,
+        retry_backoff_s=0.1, sleep=sleeps.append,
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        p.complete(ChatRequest(model="m", messages=[{"role": "user", "content": "q"}]))
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_timeout_is_retried_then_succeeds():
+    calls = []
+
+    def slow_once(request):
+        calls.append(1)
+        if len(calls) == 1:
+            raise httpx.TimeoutException("slow", request=request)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        })
+
+    c = httpx.Client(base_url="http://x/v1", transport=httpx.MockTransport(slow_once))
+    sleeps = []
+    p = OpenAICompatibleProvider(
+        base_url="http://x/v1", client=c, max_retries=2,
+        retry_backoff_s=0.1, sleep=sleeps.append, rand=lambda: 0.0,
+    )
+    assert p.complete(ChatRequest(model="m", messages=[{"role": "user", "content": "q"}])).text == "ok"
+    assert len(calls) == 2
+    assert len(sleeps) == 1
+
+
+def test_retry_after_header_is_honoured_and_capped():
+    calls = []
+
+    def limited(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, headers={"Retry-After": "60"}, json={"error": "slow down"})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        })
+
+    c = httpx.Client(base_url="http://x/v1", transport=httpx.MockTransport(limited))
+    sleeps = []
+    p = OpenAICompatibleProvider(
+        base_url="http://x/v1", client=c, max_retries=1,
+        retry_backoff_s=0.1, retry_max_s=2.0, sleep=sleeps.append,
+    )
+    p.complete(ChatRequest(model="m", messages=[{"role": "user", "content": "q"}]))
+    assert sleeps == [2.0]  # capped by retry_max_s
+
+
+def test_provider_retry_config_is_wired_from_env(monkeypatch):
+    monkeypatch.setenv("AEGIS_PROVIDER", "openai")
+    monkeypatch.setenv("AEGIS_BASE_URL", "http://test.local/v1")
+    monkeypatch.setenv("AEGIS_API_KEY", "k")
+    monkeypatch.setenv("AEGIS_PROVIDER_MAX_RETRIES", "5")
+    monkeypatch.setenv("AEGIS_PROVIDER_RETRY_BACKOFF_S", "0.25")
+    monkeypatch.setenv("AEGIS_PROVIDER_RETRY_MAX_S", "4")
+    cfg = AegisConfig.load(None)
+    p = get_provider(cfg)
+    try:
+        assert p.max_retries == 5
+        assert p.retry_backoff_s == 0.25
+        assert p.retry_max_s == 4.0
+    finally:
+        p.close()
 
 
 def test_provider_close_releases_client():

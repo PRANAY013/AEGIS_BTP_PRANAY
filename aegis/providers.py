@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -37,6 +39,11 @@ LATENCY_MS: dict[str, float] = {
 }
 DEFAULT_PRICE = (0.005, 0.015)
 DEFAULT_LATENCY = 800.0
+
+logger = logging.getLogger(__name__)
+
+#: HTTP statuses that are worth retrying (throttling + transient upstream faults)
+_RETRYABLE_STATUS = frozenset({429})
 
 
 @dataclass
@@ -184,17 +191,81 @@ class OpenAICompatibleProvider:
     #: whether a cache-hit-equivalent cost should be applied (overridden to 0 for local)
     _free = False
 
-    def __init__(self, base_url: str, api_key: str = "", timeout: float = 60.0, client=None):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        timeout: float = 60.0,
+        client=None,
+        *,
+        max_retries: int = 3,
+        retry_backoff_s: float = 0.5,
+        retry_max_s: float = 8.0,
+        sleep=None,
+        rand=None,
+    ):
         import httpx  # lazy
 
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._client = client or httpx.Client(base_url=base_url, timeout=timeout, headers=headers)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self.retry_max_s = max(0.0, float(retry_max_s))
+        self._sleep = sleep or time.sleep
+        self._rand = rand or random.random
 
     def _price(self, model: str, tin: int, tout: int) -> float:
         if self._free:
             return 0.0  # local model -> negligible runtime cost (the AEGIS thesis)
         in_price, out_price = PRICING.get(model, DEFAULT_PRICE)
         return (tin / 1000.0) * in_price + (tout / 1000.0) * out_price
+
+    @staticmethod
+    def _is_retryable_status(status: int) -> bool:
+        return status in _RETRYABLE_STATUS or 500 <= status < 600
+
+    def _retry_delay(self, attempt: int, response=None) -> float:
+        """Bounded exponential backoff with equal-jitter; honours Retry-After."""
+        if response is not None:
+            raw = response.headers.get("Retry-After")
+            if raw:
+                try:
+                    return min(max(0.0, float(raw)), self.retry_max_s)
+                except ValueError:
+                    pass  # HTTP-date form -> fall back to exponential backoff
+        cap = min(self.retry_max_s, self.retry_backoff_s * (2 ** attempt))
+        return cap * (0.5 + 0.5 * self._rand())
+
+    def _post_with_retry(self, payload: dict[str, Any]):
+        import httpx  # lazy
+
+        attempts = self.max_retries + 1
+        for attempt in range(attempts):
+            last = attempt == attempts - 1
+            try:
+                r = self._client.post("/chat/completions", json=payload)
+                r.raise_for_status()
+                return r
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if last or not self._is_retryable_status(status):
+                    raise
+                delay = self._retry_delay(attempt, exc.response)
+                logger.warning(
+                    "provider HTTP %s (attempt %d/%d), retrying in %.2fs",
+                    status, attempt + 1, attempts, delay,
+                )
+                self._sleep(delay)
+            except httpx.TimeoutException:
+                if last:
+                    raise
+                delay = self._retry_delay(attempt)
+                logger.warning(
+                    "provider timeout (attempt %d/%d), retrying in %.2fs",
+                    attempt + 1, attempts, delay,
+                )
+                self._sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def complete(self, request: ChatRequest) -> ChatResponse:
         t0 = time.time()
@@ -216,8 +287,7 @@ class OpenAICompatibleProvider:
             payload["response_format"] = request.response_format
         if request.seed is not None:
             payload["seed"] = request.seed
-        r = self._client.post("/chat/completions", json=payload)
-        r.raise_for_status()
+        r = self._post_with_retry(payload)
         data = r.json()
         choice = data["choices"][0]
         message = choice.get("message") or {}
@@ -264,8 +334,10 @@ class LocalLLMProvider(OpenAICompatibleProvider):
 
     _free = True
 
-    def __init__(self, base_url: str = "http://localhost:11434/v1", timeout: float = 120.0, client=None):
-        super().__init__(base_url=base_url, api_key="", timeout=timeout, client=client)
+    def __init__(self, base_url: str = "http://localhost:11434/v1", timeout: float = 120.0,
+                 client=None, **retry_kwargs):
+        super().__init__(base_url=base_url, api_key="", timeout=timeout, client=client,
+                         **retry_kwargs)
 
 
 def get_provider(config) -> LLMProvider:
@@ -278,9 +350,14 @@ def get_provider(config) -> LLMProvider:
     kind = getattr(config, "provider", "mock")
     if kind == "mock":
         return MockProvider()
+    retry_kwargs = {
+        "max_retries": getattr(config, "provider_max_retries", 3),
+        "retry_backoff_s": getattr(config, "provider_retry_backoff_s", 0.5),
+        "retry_max_s": getattr(config, "provider_retry_max_s", 8.0),
+    }
     if kind in ("local", "ollama"):
         base = os.environ.get("AEGIS_LOCAL_BASE_URL") or getattr(config, "local_base_url", "http://localhost:11434/v1")
-        return LocalLLMProvider(base_url=base)
+        return LocalLLMProvider(base_url=base, **retry_kwargs)
     if kind in ("openai", "anthropic", "azure"):
         base = os.environ.get("AEGIS_BASE_URL") or getattr(config, "provider_base_url", "")
         if not base:
@@ -288,7 +365,7 @@ def get_provider(config) -> LLMProvider:
                 f"provider {kind!r} requires AEGIS_BASE_URL or config.provider_base_url"
             )
         key = os.environ.get("AEGIS_API_KEY", "")
-        return OpenAICompatibleProvider(base_url=base, api_key=key)
+        return OpenAICompatibleProvider(base_url=base, api_key=key, **retry_kwargs)
     raise ValueError(
         f"unknown provider {kind!r}: supported values are "
         "'mock', 'local'/'ollama', 'openai', 'anthropic', 'azure'"

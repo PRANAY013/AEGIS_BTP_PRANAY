@@ -118,3 +118,13 @@ working scaffolding for M4, not M4 itself.
 failures on the offline suite) → M2 dual serving + `/health` + `/v1/models` → M3 ATP/GER
 → M4 full BFCL ablations. Do not start M3 before H2/H3 are measured, or the cognitive
 overhead budget cannot be attributed honestly.
+
+## 7. Progress log
+
+- **2026-12-29 — H1 complete.** `OpenAICompatibleProvider` now bounds retries on
+  429/5xx/timeout (default 3, jittered exponential backoff, `Retry-After` capped,
+  fail-loud after last attempt; 4xx other than 429 never retried). Config knobs +
+  env overlays added. Evidence: offline suite green; `scripts/live_check.py` 6/6
+  three consecutive times; strict live labelled bench completed on Groq despite
+  repeated 429s (retried after 6s `Retry-After`). Next: H2/H3 (Step 2 in
+  `docs/EXECUTION_PLAN.md`).

@@ -19,6 +19,9 @@ _ENV_OVERLAY = {
     "AEGIS_BASE_URL": "provider_base_url",
     "AEGIS_SMALL_MODEL": "small_model",
     "AEGIS_LARGE_MODEL": "large_model",
+    "AEGIS_PROVIDER_MAX_RETRIES": "provider_max_retries",
+    "AEGIS_PROVIDER_RETRY_BACKOFF_S": "provider_retry_backoff_s",
+    "AEGIS_PROVIDER_RETRY_MAX_S": "provider_retry_max_s",
     "AEGIS_NAMESPACE": "namespace",
     "AEGIS_EMBEDDER": "embedder",
     "AEGIS_ALLOW_INSECURE_LOCAL_ADMIN": "allow_insecure_local_admin",
@@ -99,6 +102,10 @@ class AegisConfig:
     local_base_url: str = "http://localhost:11434/v1"  # local LLM server (Ollama/LM Studio/llama.cpp/vLLM)
     small_model: str = "mock-small"
     large_model: str = "mock-large"
+    # bounded retry for transient upstream failures (429 / 5xx / timeout)
+    provider_max_retries: int = 3
+    provider_retry_backoff_s: float = 0.5
+    provider_retry_max_s: float = 8.0
 
     # --- router ---
     router: str = "heuristic"       # "heuristic" (default) | "judge_gated" | "learned"(stretch)
