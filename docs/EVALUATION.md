@@ -90,7 +90,23 @@ is the "no grading your own homework" rule from DESIGN.md §7 M0.
 
 ---
 
-## 4. Statistical protocol — what `aegis/stats.py` implements (DESIGN.md §11.4)
+## 4. Simple tool-agent + BFCL v3 (real tool-calling path)
+
+To validate AEGIS on real tool calls (not only mock scripted prompts), the repo
+includes a minimal in-repo loop:
+
+- `aegis/tools.py` — deterministic local tools (`calculator`, `lookup_fact`, `utc_clock`) with JSON schemas.
+- `aegis/tool_agent.py` — `ToolLoopAgent` runs `Gateway.chat` in a max-step loop, executes returned `tool_calls`, appends tool results, and records tool spans.
+- `scripts/tool_agent_live.py` — live Groq smoke run proving a real model can call a tool through AEGIS and return a final answer.
+
+For external benchmarking, the preferred first harness is **BFCL v3** (`bfcl-eval==2025.6.8`) because it has deterministic AST/state scoring and multi-turn tool-call categories. Integration lives in `benchmarks/bfcl/` and registers:
+
+- `groq-<model>-direct-FC` (baseline: Groq OpenAI-compatible endpoint)
+- `groq-<model>-aegis-FC` (treatment: same model through AEGIS `/v1/chat/completions`)
+
+Run small subsets first (`--limit`) due to Groq free-tier limits. See `docs/AGENT_AND_BFCL.md` and `benchmarks/bfcl/README.md` for the full rationale/commands.
+
+## 5. Statistical protocol — what `aegis/stats.py` implements (DESIGN.md §11.4)
 
 Every headline KPI ships with uncertainty, computed in **pure numpy** (no
 scipy/statsmodels), deterministic given a seed so a benchmark reproduces exactly.
@@ -121,7 +137,7 @@ scipy/statsmodels), deterministic given a seed so a benchmark reproduces exactly
 
 ---
 
-## 5. Judge evaluation (RQ3) — DESIGN.md §11.5
+## 6. Judge evaluation (RQ3) — DESIGN.md §11.5
 
 The distilled CPU judge is evaluated **three ways, always together**, because each
 number answers a different question:
@@ -139,7 +155,7 @@ accurate but overconfident is unsafe as a gate.
 
 ---
 
-## 6. Honest latency & false-hit measurement (DESIGN.md §11.8, §9.3)
+## 7. Honest latency & false-hit measurement (DESIGN.md §11.8, §9.3)
 
 ### Latency — never "excluding embedding"
 `eval_plane_a.replay_decision_layer` reports **end-to-end** latency:
@@ -168,7 +184,7 @@ rigged.
 
 ---
 
-## 7. Threats to validity & reproducibility (DESIGN.md §11.9, §17)
+## 8. Threats to validity & reproducibility (DESIGN.md §11.9, §17)
 
 **Threats, stated openly:**
 - **Synthetic-workload / mock-only external validity.** The offline corpus is

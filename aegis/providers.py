@@ -18,10 +18,17 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
-# price per 1k tokens (input, output) — plausible 10x small/large split
+# price per 1k tokens (input, output)
 PRICING: dict[str, tuple[float, float]] = {
-    "mock-large": (0.005, 0.015),
+    "mock-large": (0.005, 0.015),     # plausible 10x small/large split (offline mock only)
     "mock-small": (0.0005, 0.0015),
+    # Groq official rates, USD per 1M tokens (checked 2026-12-28):
+    #   https://console.groq.com/docs/model/openai/gpt-oss-20b   ($0.17 in / $0.36 out)
+    #   https://console.groq.com/docs/model/openai/gpt-oss-120b  ($0.33 in / $0.71 out)
+    # Unknown real models still fall back to DEFAULT_PRICE; add explicit rates
+    # before reporting cost/savings KPIs for any other model.
+    "openai/gpt-oss-20b": (0.00017, 0.00036),
+    "openai/gpt-oss-120b": (0.00033, 0.00071),
 }
 # simulated per-call base latency (ms) by model
 LATENCY_MS: dict[str, float] = {
