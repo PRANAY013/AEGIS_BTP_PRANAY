@@ -31,6 +31,8 @@ PRICING: dict[str, tuple[float, float]] = {
     # before reporting cost/savings KPIs for any other model.
     "openai/gpt-oss-20b": (0.00017, 0.00036),
     "openai/gpt-oss-120b": (0.00033, 0.00071),
+    # Groq Qwen3.8 27B (checked 2026-12-29, $0.80 in / $4.00 out per 1M tokens)
+    "qwen/qwen3.8-27b": (0.00080, 0.00400),
 }
 # simulated per-call base latency (ms) by model
 LATENCY_MS: dict[str, float] = {
@@ -58,6 +60,7 @@ class ChatRequest:
     stop: Optional[list[str]] = None
     response_format: Optional[Any] = None
     seed: Optional[int] = None
+    reasoning_effort: Optional[str] = None
 
 
 @dataclass
@@ -287,6 +290,8 @@ class OpenAICompatibleProvider:
             payload["response_format"] = request.response_format
         if request.seed is not None:
             payload["seed"] = request.seed
+        if request.reasoning_effort:
+            payload["reasoning_effort"] = request.reasoning_effort
         r = self._post_with_retry(payload)
         data = r.json()
         choice = data["choices"][0]

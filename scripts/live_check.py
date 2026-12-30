@@ -23,7 +23,7 @@ import os
 import sys
 import tempfile
 
-from aegis.config import AegisConfig
+from aegis.config import MODEL_PRESETS, AegisConfig, apply_model_preset
 from aegis.gateway import Gateway
 from aegis.providers import ChatRequest, content_to_text, get_provider
 from aegis.schema import CACHE_EXACT_HIT, CACHE_MISS
@@ -59,11 +59,15 @@ def _run(checks: list, name: str, fn) -> bool:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="aegis.toml")
+    parser.add_argument("--preset", default=None, choices=sorted(MODEL_PRESETS),
+                        help="swap the configured small/large models (e.g. qwen)")
     args = parser.parse_args(argv)
 
     cfg = AegisConfig.load(args.config)
+    if args.preset:
+        apply_model_preset(cfg, args.preset)
     print(f"[live] provider={cfg.provider} base_url={cfg.provider_base_url or cfg.local_base_url}")
-    print(f"[live] small={cfg.small_model} large={cfg.large_model}")
+    print(f"[live] preset={cfg.model_preset or 'custom'} small={cfg.small_model} large={cfg.large_model}")
     if cfg.provider == "mock":
         print("[live] ERROR: config selects the offline mock provider; set "
               "AEGIS_PROVIDER=openai (etc.) in .env", file=sys.stderr)
@@ -75,6 +79,7 @@ def main(argv=None) -> int:
 
     provider = get_provider(cfg)
     checks: list = []
+    effort = cfg.reasoning_effort or None
 
     def small_basic():
         r = provider.complete(ChatRequest(
@@ -82,6 +87,7 @@ def main(argv=None) -> int:
             messages=[{"role": "user", "content": "Reply with exactly: OK"}],
             temperature=0.0,
             max_tokens=128,
+            reasoning_effort=effort,
         ))
         text = content_to_text(r.text)
         if not text.strip():
@@ -94,6 +100,7 @@ def main(argv=None) -> int:
             messages=[{"role": "user", "content": "Reply with exactly: OK"}],
             temperature=0.0,
             max_tokens=128,
+            reasoning_effort=effort,
         ))
         text = content_to_text(r.text)
         if not text.strip():
@@ -111,6 +118,7 @@ def main(argv=None) -> int:
             ],
             temperature=0.0,
             max_tokens=256,
+            reasoning_effort=effort,
         ))
         text = content_to_text(r.text)
         if "42" not in text:
@@ -125,6 +133,7 @@ def main(argv=None) -> int:
             tool_choice={"type": "function", "function": {"name": "get_weather"}},
             temperature=0.0,
             max_tokens=256,
+            reasoning_effort=effort,
         ))
         if not r.tool_calls:
             raise AssertionError(
@@ -181,6 +190,7 @@ def main(argv=None) -> int:
             response_format={"type": "json_object"},
             temperature=0.0,
             max_tokens=256,
+            reasoning_effort=effort,
         ))
         parsed = json.loads(content_to_text(r.text))
         if parsed.get("ok") is not True:

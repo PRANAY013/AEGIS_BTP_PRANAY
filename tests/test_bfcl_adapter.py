@@ -45,6 +45,21 @@ def test_aegis_handler_ignores_upstream_base_url(monkeypatch):
     assert handler.api_model == "openai/gpt-oss-120b"
 
 
+def test_register_models_supports_qwen_preset(monkeypatch):
+    _patch_bfcl(monkeypatch)
+    mapping = {}
+    monkeypatch.setattr(
+        aegis_bfcl, "_import_bfcl",
+        lambda: (mapping, lambda **kw: types.SimpleNamespace(**kw), _FakeOpenAIHandler),
+    )
+    monkeypatch.delenv("AEGIS_BFCL_MODEL", raising=False)
+    monkeypatch.setenv("AEGIS_LARGE_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("AEGIS_MODEL_PRESET", "qwen")
+    names = aegis_bfcl.register_models()
+    assert "groq-qwen-qwen3-8-27b-direct-FC" in names
+    assert "groq-qwen-qwen3-8-27b-aegis-FC" in names
+
+
 def test_direct_handler_uses_upstream_base_url(monkeypatch):
     _patch_bfcl(monkeypatch)
     monkeypatch.setenv("AEGIS_BASE_URL", "https://api.groq.com/openai/v1")

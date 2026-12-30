@@ -17,15 +17,21 @@ measurable gate; a step is only checked off when its gate passes on the repo.
   completed (observed `HTTP 429` retries with 6.00s `Retry-After` wait, then
   success, no silent fallback).
 
-## Step 2 · H2/H3 — Fix measured RQ3 failures
-- [ ] **2a** `HeuristicVerifier`: word-order/sequence check, negation scope,
-      numeric order, tool-schema fingerprint. Zero new deps.
-- [ ] **2b** `DistilledJudge`: temperature scaling fit on group-disjoint `cal`;
+## Step 2 · H2/H3 — Fix measured RQ3 failures  ✅ DONE (2026-12-30)
+- [x] **2a** `HeuristicVerifier`: ordered token/number sequence check (word order,
+      numeric order), negation, tool-schema fingerprint. Zero new deps.
+- [x] **2b** `DistilledJudge`: temperature scaling fit on group-disjoint `cal`;
       split conformal abstention; report ECE on group-disjoint `test`.
-- [ ] **2c** Opt-in Stage-2 local NLI verifier only if 2a leaves false-hit ≥ 0.05
-      or break-even latency regresses.
-- Gate: adversarial false-hit < 0.05; judge ECE < 0.05 on group-disjoint test
-  (≥8 groups); verifier p95 ≤ 5 ms on CPU.
+      `_judge_eval` now uses a deterministic 40/20/40 group-disjoint split.
+- [x] **2c** Stage-2 NLI verifier not needed: Stage-1 false-hit is 0.0 (< 0.05)
+      at p95 0.010 ms (far below the 5 ms budget), so keep the stack local/numpy.
+- Gate: ✅ adversarial false-hit `0.0` (< 0.05); judge ECE `0.0012` post-scaling
+  (raw `0.1940`) on group-disjoint test (8 test groups, 398 rows); verifier p95
+  `0.010 ms`. **Disclosure:** this is still the offline mock bench (`::DEGRADED`
+  lexical signal), a mechanism check, not real-model RQ3 evidence.
+- Bonus: named model presets (`AEGIS_MODEL_PRESET=gpt-oss|qwen`, CLI `--preset`,
+  `make ... PRESET=qwen`) for live scripts + tool agent + BFCL; Qwen preset sets
+  `reasoning_effort=none` (needed for reliable forced tool calls on Groq).
 
 ## Step 3 · M2 — Dual serving + measured overhead
 - [ ] `DualProvider` (`small_provider`/`large_provider`, bases), nested

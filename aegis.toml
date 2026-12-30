@@ -24,6 +24,7 @@ provider_base_url = ""   # e.g. "https://api.groq.com/openai/v1" for hosted Open
 local_base_url = "http://localhost:11434/v1"   # Ollama / LM Studio / llama.cpp / vLLM
 small_model = "mock-small"
 large_model = "mock-large"
+model_preset = ""                 # "" | "gpt-oss" | "qwen" (override via AEGIS_MODEL_PRESET)
 provider_max_retries = 3          # bounded retries on 429 / 5xx / timeout only
 provider_retry_backoff_s = 0.5    # exponential backoff base (equal jitter)
 provider_retry_max_s = 8.0        # cap per wait (and Retry-After cap)

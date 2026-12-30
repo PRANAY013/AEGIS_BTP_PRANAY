@@ -8,8 +8,17 @@ import dataclasses
 
 import pytest
 
-from aegis.cli import _grouped_split, _judge_eval, main
+from aegis.cli import (
+    _grouped_split,
+    _grouped_split_three,
+    _judge_eval,
+    _offline_mock_config,
+    _prompt_groups_from_scenarios,
+    _prompts_from_scenarios,
+    main,
+)
 from aegis.config import AegisConfig
+from aegis.workload import generate_tier_b
 
 
 def test_bench_end_to_end(tmp_path):
@@ -73,6 +82,36 @@ def test_grouped_split_keeps_prompt_groups_together():
     assert set(groups[i] for i in dev).isdisjoint({groups[i] for i in test})
     assert sorted(dev + test) == list(range(len(groups)))
     assert _grouped_split(groups, seed=7) == (dev, test)
+
+
+def test_grouped_split_three_is_group_disjoint_and_stratified():
+    groups = [f"g{i % 20}" for i in range(200)]
+    labels = [i % 2 for i in range(200)]
+    tr, cal, te = _grouped_split_three(groups, labels=labels, seed=42)
+    assert set(groups[i] for i in tr).isdisjoint({groups[i] for i in cal})
+    assert set(groups[i] for i in tr).isdisjoint({groups[i] for i in te})
+    assert set(groups[i] for i in cal).isdisjoint({groups[i] for i in te})
+    assert sorted(tr + cal + te) == list(range(200))
+    assert len({labels[i] for i in tr}) == 2
+    assert len({labels[i] for i in cal}) == 2
+    assert len({labels[i] for i in te}) == 2
+    assert _grouped_split_three(groups, labels=labels, seed=42) == (tr, cal, te)
+
+
+def test_judge_eval_rq3_gates_on_grouped_mock_split():
+    cfg = _offline_mock_config(None, 42)
+    scenarios = generate_tier_b(300, seed=42)
+    prompts = _prompts_from_scenarios(scenarios)
+    groups = _prompt_groups_from_scenarios(scenarios)
+    res = _judge_eval(cfg, prompts, seed=42, groups=groups)
+    assert res is not None
+    # H2 gate: post-scaling ECE < 0.05 on group-disjoint test (>= 8 groups)
+    assert res["calibration"]["ece"] < 0.05
+    assert res["calibration_raw"]["ece"] >= res["calibration"]["ece"]
+    assert res["n_test_groups"] >= 8
+    assert res["temperature"] > 0.0
+    assert res["conformal"]["alpha"] == 0.1
+    assert 0.0 <= res["conformal"]["coverage"] <= 1.0
 
 
 def test_judge_eval_refuses_mock_gold_on_real_provider():

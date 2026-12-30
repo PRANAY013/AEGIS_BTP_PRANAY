@@ -25,12 +25,15 @@ def test_verifier_rejects_antonym_tense_entity_but_allows_formatting():
     assert not v.verify("is it safe", "is it not safe")
 
 
-def test_false_hit_rate_is_non_zero_and_honest():
-    # The adversarial set now includes word-order pairs the verifier cannot catch,
-    # so the measured false-hit rate is a real worst-case number, not 0 by design.
+def test_false_hit_rate_is_below_target_with_honest_eval():
+    # H3 gate: upgraded Stage-1 verifier blocks all adversarial minimal pairs
+    # (numbers, negation, entity, antonym, tense, word order) while still serving
+    # formatting-only near-duplicates. Non-circularity is covered by
+    # test_false_hit_eval_detects_false_hit_when_verifier_passes.
     res = false_hit_eval(adversarial_pairs(40, seed=42), AegisConfig())
     assert res["n"] == 40
-    assert res["false_hit_rate"] > 0.0  # honesty: not circular-zero
+    assert res["false_hit_rate"] < 0.05
+    assert res["hits"] > 0  # safe formatting/identical pairs still hit
 
 
 def test_tier_b_is_deterministic_with_emergent_duplication():

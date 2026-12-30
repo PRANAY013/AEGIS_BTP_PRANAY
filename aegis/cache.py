@@ -22,6 +22,7 @@ from typing import Optional
 
 import numpy as np
 
+from .normalize import toolset_fingerprint
 from .providers import ChatResponse
 from .schema import new_id
 
@@ -45,6 +46,9 @@ _ENTITY_STOPLIST = frozenset(
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _NEGATION_RE = re.compile(r"\bno\b|\bnot\b|\bnever\b|\bnone\b|n't")
 _WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z'\-]*\b")
+# Ordered word/number tokens used for the sequence guard (case/punct/space invariant).
+_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z'\-]*\b|\d+(?:\.\d+)?")
+_UNSET = object()
 
 # Function words ignored when comparing content tokens (so pure formatting
 # differences don't block a safe hit, but content-word changes do). Auxiliary
@@ -61,44 +65,61 @@ class HeuristicVerifier:
     """Minimal-pair guard: reject a semantic hit if the two prompts differ in a
     way that almost certainly changes the answer.
 
-    We check three cheap, high-precision signals (DESIGN.md §7 M2, C1):
-      * **numbers** differ (multiset)     — "add 2 and 3" vs "add 2 and 4",
-      * **negation** count differs        — "is it safe" vs "is it not safe",
-      * **capitalized entity** set differs — "capital of France" vs "of Germany".
+    We check cheap, high-precision signals (DESIGN.md §7 M2, C1 / H3):
+      * **numbers** differ (multiset AND order) — "add 2 and 3" vs "add 2 and 4",
+      * **negation** count differs              — "is it safe" vs "is it not safe",
+      * **ordered token sequence** differs      — catches word-order swaps
+        ("profit before tax" vs "tax before profit"), antonyms, tense and entity
+        changes with the same unordered token set,
+      * **tool-schema fingerprint** differs when tools are supplied.
 
-    ``verify`` returns True (safe to serve the cached answer) ONLY when none of
-    those differ. It is intentionally conservative: a wrongly-rejected hit only
-    costs a cache miss, whereas a wrongly-served hit is a correctness failure.
+    Case, whitespace and punctuation differences preserve the token sequence, so
+    formatting-only variants still hit. ``verify`` is intentionally conservative:
+    a wrongly-rejected hit only costs a cache miss, whereas a wrongly-served hit
+    is a correctness failure.
     """
 
     def _numbers(self, text: str) -> Counter:
         return Counter(_NUMBER_RE.findall(text))
 
+    def _number_sequence(self, text: str) -> tuple[str, ...]:
+        return tuple(_NUMBER_RE.findall(text))
+
     def _negations(self, text: str) -> int:
         return len(_NEGATION_RE.findall(text.lower()))
 
-    def _entities(self, text: str) -> frozenset:
+    def _entity_tokens(self, text: str) -> frozenset:
         toks = _WORD_RE.findall(text)
         return frozenset(t for t in toks if t[:1].isupper() and t not in _ENTITY_STOPLIST)
 
     def _content_tokens(self, text: str) -> frozenset:
-        """Lowercased content words (minus function words). Differences here are
-        high-precision signals of a changed answer: antonyms (increase/decrease),
-        entity swaps (france/germany), and added content words (tense: 'was')."""
+        """Lowercased content words (minus function words)."""
         return frozenset(
             t.lower() for t in _WORD_RE.findall(text) if t.lower() not in _CONTENT_STOP
         )
 
-    def verify(self, query_text: str, cached_query_text: str) -> bool:
+    def _token_sequence(self, text: str) -> tuple[str, ...]:
+        """Ordered, case/punctuation/whitespace-normalized word+number sequence."""
+        return tuple(t.lower() for t in _TOKEN_RE.findall(text or ""))
+
+    def verify(self, query_text: str, cached_query_text: str, *,
+               tools_a=_UNSET, tools_b=_UNSET) -> bool:
+        # Tools: compare the canonical schema fingerprint when supplied.
+        if tools_a is not _UNSET or tools_b is not _UNSET:
+            if tools_a is _UNSET or tools_b is _UNSET:
+                return False
+            if toolset_fingerprint(tools_a) != toolset_fingerprint(tools_b):
+                return False
         if self._numbers(query_text) != self._numbers(cached_query_text):
+            return False
+        if self._number_sequence(query_text) != self._number_sequence(cached_query_text):
             return False
         if self._negations(query_text) != self._negations(cached_query_text):
             return False
-        # Content-token equality subsumes the entity check and also catches
-        # antonym/tense/content-word swaps. It still admits formatting-only
-        # variants (identical content tokens). Word-ORDER changes with the same
-        # token set are the known residual risk -- measured, not hidden (§11.1).
-        if self._content_tokens(query_text) != self._content_tokens(cached_query_text):
+        # Ordered sequence equality subsumes the old content-token-set check and
+        # closes the word-order hole: formatting-only variants still match, while
+        # reordering words with an identical token multiset is rejected.
+        if self._token_sequence(query_text) != self._token_sequence(cached_query_text):
             return False
         return True
 
@@ -192,7 +213,7 @@ class SemanticCache:
         self._entries: dict[str, dict] = {}  # id -> {query, resp, ts, scope}
 
     def put(self, semantic_text: str, embedding: np.ndarray, resp: ChatResponse,
-            scope: Optional[str] = None) -> None:
+            scope: Optional[str] = None, tools: Optional[list] = None) -> None:
         entry_id = new_id("sc_")
         self.index.add(entry_id, np.asarray(embedding, dtype=np.float32))
         self._entries[entry_id] = {
@@ -200,14 +221,16 @@ class SemanticCache:
             "resp": resp,
             "ts": time.time(),
             "scope": scope,
+            "tools": tools or [],
         }
 
     def lookup(self, semantic_text: str, embedding: np.ndarray,
-               scope: Optional[str] = None):
+               scope: Optional[str] = None, tools: Optional[list] = None):
         """Return (hit, resp, similarity, matched_query, verifier_pass).
 
         Only entries with the identical isolation ``scope`` are candidates, so
         tenancy/agent/toolset/model/decoding parameters can never cross-hit.
+        The verifier additionally checks the canonical tool-schema fingerprint.
         """
         total = len(self._entries)
         if total == 0:
@@ -224,7 +247,15 @@ class SemanticCache:
             matched_query = entry["query"]
             if sim < self.threshold:
                 return (False, None, float(sim), matched_query, None)
-            if not self.verifier.verify(semantic_text, matched_query):
+            try:
+                ok = self.verifier.verify(
+                    semantic_text, matched_query,
+                    tools_a=tools or [], tools_b=entry.get("tools") or [],
+                )
+            except TypeError:
+                # Custom/legacy verifier that only accepts two positional args.
+                ok = self.verifier.verify(semantic_text, matched_query)
+            if not ok:
                 return (False, None, float(sim), matched_query, False)
             return (True, entry["resp"], float(sim), matched_query, True)
         # No entry in this isolation scope.

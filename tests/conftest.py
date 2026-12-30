@@ -35,6 +35,7 @@ def _isolate_aegis_env(monkeypatch):
             monkeypatch.delenv(key, raising=False)
     import aegis.config as config_mod
 
+    config_mod._DOTENV_INJECTED.clear()
     real_load = config_mod._load_dotenv
 
     def _load_dotenv_without_repo_file(path: str = ".env") -> None:

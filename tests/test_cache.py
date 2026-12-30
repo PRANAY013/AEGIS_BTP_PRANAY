@@ -34,6 +34,28 @@ def test_verifier_rejects_entity_diff():
     assert not v.verify("What is the capital of France", "What is the capital of Germany")
 
 
+def test_verifier_rejects_word_order_swap():
+    v = HeuristicVerifier()
+    assert not v.verify(
+        "the quarterly report shows profit before tax adjustments",
+        "the quarterly report shows tax before profit adjustments",
+    )
+
+
+def test_verifier_rejects_numeric_order_swap():
+    v = HeuristicVerifier()
+    assert not v.verify("convert 100 USD to EUR", "convert 100 EUR to USD")
+
+
+def test_verifier_checks_tool_schema_fingerprint():
+    v = HeuristicVerifier()
+    tools_a = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    tools_b = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    assert not v.verify("same text", "same text", tools_a=tools_a, tools_b=tools_b)
+    assert v.verify("same text", "same text", tools_a=tools_a, tools_b=tools_a)
+    assert not v.verify("same text", "same text", tools_a=tools_a)  # missing side
+
+
 # --------------------------------------------------------------- exact cache
 def _resp(text="hello", cost=0.01):
     return ChatResponse(text=text, model="mock-large", tokens_in=5, tokens_out=5, cost=cost)
@@ -129,6 +151,18 @@ def test_semantic_ttl_expiry_is_miss():
     time.sleep(0.06)
     hit, resp, sim, matched, vp = sc.lookup(q, emb.embed(q))
     assert hit is False and resp is None
+
+
+def test_semantic_cache_tool_schema_mutation_is_rejected():
+    sc, emb = _semantic_cache()
+    q = "What is the weather in Paris?"
+    tools_a = [{"type": "function", "function": {"name": "weather", "parameters": {}}}]
+    tools_b = [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}]
+    sc.put(q, emb.embed(q), _resp("sunny"), scope="same-scope", tools=tools_a)
+    hit, _resp_, _sim, _m, vp = sc.lookup(q, emb.embed(q), scope="same-scope", tools=tools_b)
+    assert hit is False and vp is False
+    hit, _resp_, _sim, _m, vp = sc.lookup(q, emb.embed(q), scope="same-scope", tools=tools_a)
+    assert hit is True and vp is True
 
 
 def test_semantic_cache_scope_isolation():

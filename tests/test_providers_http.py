@@ -235,6 +235,7 @@ def test_optional_params_forwarded_and_tool_call_content_null_parsed():
         stop=["DONE"],
         response_format={"type": "json_object"},
         seed=11,
+        reasoning_effort="none",
     )
     r = p.complete(req)
     assert r.text == ""
@@ -251,6 +252,7 @@ def test_optional_params_forwarded_and_tool_call_content_null_parsed():
     assert seen["stop"] == ["DONE"]
     assert seen["response_format"] == {"type": "json_object"}
     assert seen["seed"] == 11
+    assert seen["reasoning_effort"] == "none"
     assert seen["messages"][0]["content"] == [{"type": "text", "text": "hi"}]
 
 

@@ -17,6 +17,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 DEFAULT_CATEGORY = "simple"
+# Mirror of aegis.config.MODEL_PRESETS (this adapter runs in an isolated venv).
+MODEL_PRESETS = {
+    "gpt-oss": "openai/gpt-oss-120b",
+    "qwen": "qwen/qwen3.8-27b",
+}
 
 
 def _load_env_file(path: Path) -> None:
@@ -82,10 +87,13 @@ def _make_handler(
     return OpenAICompatibleBaseURLHandler
 
 
-def register_models(model: str | None = None) -> list[str]:
+def register_models(model: str | None = None, preset: str | None = None) -> list[str]:
     _load_repo_env()
     mapping, ModelConfig, _ = _import_bfcl()
-    model = model or os.getenv("AEGIS_BFCL_MODEL") or os.getenv("AEGIS_LARGE_MODEL") or DEFAULT_MODEL
+    preset = preset or os.getenv("AEGIS_MODEL_PRESET")
+    preset_model = MODEL_PRESETS.get(str(preset).strip().lower()) if preset else None
+    model = (model or os.getenv("AEGIS_BFCL_MODEL") or preset_model
+             or os.getenv("AEGIS_LARGE_MODEL") or DEFAULT_MODEL)
 
     # Direct uses the upstream Groq URL from .env; AEGIS uses ONLY the local
     # gateway URL (never AEGIS_BASE_URL, which points upstream).
@@ -195,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     reg = sub.add_parser("register", help="Print registered BFCL model IDs")
     reg.add_argument("--model", default=None)
+    reg.add_argument("--preset", default=None, choices=sorted(MODEL_PRESETS),
+                     help="swap model family (e.g. qwen)")
     gen = sub.add_parser("generate", help="Run BFCL v3 generation")
     gen.add_argument("--model", required=True)
     gen.add_argument("--test-category", default=DEFAULT_CATEGORY)
@@ -210,7 +220,10 @@ def main(argv: list[str] | None = None) -> int:
     project_root = _project_root()
     os.environ.setdefault("BFCL_PROJECT_ROOT", str(project_root))
 
-    names = register_models(args.model if args.cmd == "register" else os.getenv("AEGIS_BFCL_MODEL"))
+    names = register_models(
+        args.model if args.cmd == "register" else os.getenv("AEGIS_BFCL_MODEL"),
+        getattr(args, "preset", None),
+    )
     if args.cmd == "register":
         for n in names:
             print(n)

@@ -143,14 +143,18 @@ class Gateway:
              tool_choice: Any = None,
              temperature: float = 0.0, top_p: float = 1.0,
              max_tokens: int = 512, stop: Optional[list[str]] = None,
-             response_format: Any = None, seed: Optional[int] = None) -> ChatResult:
+             response_format: Any = None, seed: Optional[int] = None,
+             reasoning_effort: Optional[str] = None) -> ChatResult:
         self._metrics["requests"] += 1
+        if reasoning_effort is None:
+            reasoning_effort = getattr(self.config, "reasoning_effort", "") or None
         kwargs = dict(
             trace_id=trace_id, session_id=session_id, agent_id=agent_id,
             requested_model=requested_model, parent_id=parent_id,
             cache_mode=cache_mode, tools=tools, tool_choice=tool_choice,
             temperature=temperature, top_p=top_p, max_tokens=max_tokens,
             stop=stop, response_format=response_format, seed=seed,
+            reasoning_effort=reasoning_effort,
         )
         try:
             return self._chat_impl(messages, **kwargs)
@@ -174,7 +178,7 @@ class Gateway:
     def _chat_impl(self, messages, *, trace_id, session_id, agent_id,
                    requested_model, parent_id, cache_mode, tools, tool_choice,
                    temperature, top_p, max_tokens, stop, response_format,
-                   seed) -> ChatResult:
+                   seed, reasoning_effort=None) -> ChatResult:
         tools = tools or []
         namespace = getattr(self.config, "namespace", "default")
         # Cache identity uses the REQUESTED model (or explicit "auto"), never the
@@ -183,7 +187,7 @@ class Gateway:
             model=requested_model or "auto", messages=messages, tools=tools,
             tool_choice=tool_choice, temperature=temperature, top_p=top_p,
             max_tokens=max_tokens, stop=stop, response_format=response_format,
-            seed=seed,
+            seed=seed, reasoning_effort=reasoning_effort,
         )
 
         # 1) keys + embedding, timing the embedding so hit latency is honest.
@@ -225,7 +229,7 @@ class Gateway:
             # 4) semantic cache (opt-in) — only if no exact hit and mode==semantic.
             elif mode == "semantic":
                 hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(
-                    stext, embedding, scope=scope
+                    stext, embedding, scope=scope, tools=tools
                 )
                 similarity = sim
                 if hit:
@@ -251,7 +255,7 @@ class Gateway:
                 model=call_model, messages=messages, tools=tools,
                 tool_choice=tool_choice, temperature=temperature, top_p=top_p,
                 max_tokens=max_tokens, stop=stop, response_format=response_format,
-                seed=seed,
+                seed=seed, reasoning_effort=reasoning_effort,
             )
             resp = self._call_provider(call_req)
             resp = dataclasses.replace(resp, origin_route=route)
@@ -261,7 +265,7 @@ class Gateway:
             # future savings accounting), stored under the request-scoped,
             # agent/namespace/toolset/param-isolated key + origin route.
             self.exact_cache.put(ekey, resp)
-            self.semantic_cache.put(stext, embedding, resp, scope=scope)
+            self.semantic_cache.put(stext, embedding, resp, scope=scope, tools=tools)
             self._metrics["misses"] += 1
             self._metrics["small_routes" if route == ROUTE_SMALL else "large_routes"] += 1
 
@@ -281,7 +285,8 @@ class Gateway:
 
     def _fail_open(self, messages, *, trace_id, session_id, agent_id, parent_id,
                    requested_model, cache_mode, tools, tool_choice, temperature,
-                   top_p, max_tokens, stop, response_format, seed) -> ChatResult:
+                   top_p, max_tokens, stop, response_format, seed,
+                   reasoning_effort=None) -> ChatResult:
         self._metrics["fail_open_count"] += 1
         self._metrics["misses"] += 1
         self._metrics["large_routes"] += 1
@@ -291,6 +296,7 @@ class Gateway:
             model=model, messages=messages, tools=tools, tool_choice=tool_choice,
             temperature=temperature, top_p=top_p, max_tokens=max_tokens,
             stop=stop, response_format=response_format, seed=seed,
+            reasoning_effort=reasoning_effort,
         )
         # Direct fallback to the large model. If the upstream also fails, raise
         # ProviderError (HTTP 502/503) instead of returning an empty 200.
@@ -343,6 +349,7 @@ class Gateway:
                 "response_format": req.response_format,
                 "seed": req.seed,
                 "tool_choice": req.tool_choice,
+                "reasoning_effort": req.reasoning_effort,
             },
             input=messages,
             output=served.text,
@@ -496,6 +503,7 @@ def build_app(gateway: "Gateway"):
                 stop=body.get("stop"),
                 response_format=body.get("response_format"),
                 seed=body.get("seed"),
+                reasoning_effort=body.get("reasoning_effort"),
             )
         except ProviderError as exc:
             logger.warning("POST /v1/chat/completions upstream failure: %s", exc)

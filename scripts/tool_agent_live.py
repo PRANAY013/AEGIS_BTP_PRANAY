@@ -3,22 +3,35 @@
 
 Uses the configured real provider (.env). Runs a deterministic local calculator
 tool call and prints the result. Exit non-zero on failure.
+
+Swap model family without editing .env:
+    python scripts/tool_agent_live.py --preset qwen
+    AEGIS_MODEL_PRESET=qwen python scripts/tool_agent_live.py
 """
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import tempfile
 
-from aegis.config import AegisConfig
+from aegis.config import MODEL_PRESETS, AegisConfig, apply_model_preset
 from aegis.gateway import Gateway
 from aegis.providers import get_provider
 from aegis.store import TraceStore
 from aegis.tool_agent import ToolLoopAgent
 
 
-def main() -> int:
-    cfg = AegisConfig.load("aegis.toml")
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="aegis.toml")
+    parser.add_argument("--preset", default=None, choices=sorted(MODEL_PRESETS),
+                        help="swap the configured small/large models (e.g. qwen)")
+    args = parser.parse_args(argv)
+
+    cfg = AegisConfig.load(args.config)
+    if args.preset:
+        apply_model_preset(cfg, args.preset)
     if cfg.provider == "mock":
         print("ERROR: provider is mock; configure real provider in .env", file=sys.stderr)
         return 2
@@ -26,6 +39,8 @@ def main() -> int:
         print("ERROR: AEGIS_API_KEY missing", file=sys.stderr)
         return 2
 
+    print(f"[tool-agent] preset={cfg.model_preset or 'custom'} "
+          f"small={cfg.small_model} large={cfg.large_model}")
     provider = get_provider(cfg)
     try:
         with tempfile.TemporaryDirectory() as td:

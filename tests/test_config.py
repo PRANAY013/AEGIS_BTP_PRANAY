@@ -94,3 +94,56 @@ def test_env_overlay_applies_without_toml(monkeypatch):
     # no file given, but env should still overlay onto the defaults
     cfg = AegisConfig.load("")
     assert cfg.cache_store == "redis"
+
+
+def test_model_preset_swaps_gpt_to_qwen_and_env_model_wins(tmp_path, monkeypatch):
+    path = _write(tmp_path, """
+provider = "openai"
+small_model = "mock-small"
+large_model = "mock-large"
+""")
+    monkeypatch.setenv("AEGIS_MODEL_PRESET", "qwen")
+    cfg = AegisConfig.load(path)
+    assert cfg.model_preset == "qwen"
+    assert cfg.small_model == "qwen/qwen3.8-27b"
+    assert cfg.large_model == "qwen/qwen3.8-27b"
+    assert cfg.reasoning_effort == "none"
+
+    # explicit per-field env models win over the preset
+    monkeypatch.setenv("AEGIS_SMALL_MODEL", "openai/gpt-oss-20b")
+    cfg2 = AegisConfig.load(path)
+    assert cfg2.small_model == "openai/gpt-oss-20b"
+    assert cfg2.large_model == "qwen/qwen3.8-27b"
+
+
+def test_dotenv_model_preset_swaps_dotenv_models_but_not_shell_explicit(tmp_path, monkeypatch):
+    for k in ("AEGIS_SMALL_MODEL", "AEGIS_LARGE_MODEL", "AEGIS_MODEL_PRESET", "AEGIS_PROVIDER"):
+        monkeypatch.delenv(k, raising=False)
+    (tmp_path / ".env").write_text(
+        "AEGIS_PROVIDER=openai\n"
+        "AEGIS_SMALL_MODEL=openai/gpt-oss-20b\n"
+        "AEGIS_LARGE_MODEL=openai/gpt-oss-120b\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    # AEGIS_MODEL_PRESET set in the caller's shell wins over .env's model lines.
+    monkeypatch.setenv("AEGIS_MODEL_PRESET", "qwen")
+    cfg = AegisConfig.load("")
+    assert cfg.small_model == "qwen/qwen3.8-27b"
+    assert cfg.large_model == "qwen/qwen3.8-27b"
+    # A shell-explicit model var still wins per field.
+    monkeypatch.setenv("AEGIS_LARGE_MODEL", "openai/gpt-oss-20b")
+    cfg2 = AegisConfig.load("")
+    assert cfg2.small_model == "qwen/qwen3.8-27b"
+    assert cfg2.large_model == "openai/gpt-oss-20b"
+
+
+def test_invalid_model_preset_fails_loud(monkeypatch):
+    monkeypatch.setenv("AEGIS_MODEL_PRESET", "mystery")
+    with pytest.raises(ValueError, match="unknown model preset"):
+        AegisConfig.load("")
+
+
+def test_qwen_pricing_present():
+    from aegis.providers import PRICING
+    assert "qwen/qwen3.8-27b" in PRICING
+    assert PRICING["qwen/qwen3.8-27b"][0] > 0.0 and PRICING["qwen/qwen3.8-27b"][1] > 0.0

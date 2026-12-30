@@ -38,6 +38,7 @@ _PARAM_KEYS = (
     "response_format",
     "seed",
     "tool_choice",
+    "reasoning_effort",
 )
 
 

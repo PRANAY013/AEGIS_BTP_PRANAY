@@ -86,8 +86,35 @@ bash scripts/real_run.sh --strict --oracle exact data/live_eval.jsonl artifacts/
 ```
 
 A non-mock provider without an explicit oracle fails before any model call.
-Groq free tier can return `429 Too Many Requests` under bursty use; `--strict` fails
-loud in that case instead of silently falling back to mock.
+Groq free tier can return `429 Too Many Requests` under bursty use; the provider
+retries 429/5xx/timeouts with bounded jittered backoff and a capped `Retry-After`,
+then fails loud if retries are exhausted (never silently falling back to mock).
+
+### Swap model family (GPT-OSS ↔ Qwen)
+
+Named presets avoid editing `.env` each time:
+
+```dotenv
+AEGIS_MODEL_PRESET=qwen   # or gpt-oss; shell-explicit model vars still win per field
+```
+
+| Preset | small / large models | Notes |
+|---|---|---|
+| `gpt-oss` | `openai/gpt-oss-20b` / `openai/gpt-oss-120b` | Groq production |
+| `qwen` | `qwen/qwen3.8-27b` (both) | Groq preview; preset sets `reasoning_effort=none` for reliable tool calls |
+
+```bash
+make live-check PRESET=qwen
+make tool-agent PRESET=qwen
+python scripts/tool_agent_live.py --preset qwen
+AEGIS_MODEL_PRESET=qwen bash scripts/real_run.sh --strict --oracle exact data/live_eval.jsonl artifacts/live
+# BFCL: register/select the qwen IDs
+make bfcl-register PRESET=qwen
+make bfcl-direct PRESET=qwen
+```
+
+Explicit `AEGIS_SMALL_MODEL` / `AEGIS_LARGE_MODEL` in the caller's shell override
+the preset per field (so you can mix families).
 
 ### 3c. Tool agent and BFCL v3 smoke paths
 

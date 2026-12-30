@@ -128,3 +128,15 @@ overhead budget cannot be attributed honestly.
   three consecutive times; strict live labelled bench completed on Groq despite
   repeated 429s (retried after 6s `Retry-After`). Next: H2/H3 (Step 2 in
   `docs/EXECUTION_PLAN.md`).
+- **2026-12-30 — H2/H3 complete on the offline mock bench.** `HeuristicVerifier`
+  now compares ordered token/number sequences and canonical tool-schema
+  fingerprints, closing the word-order hole: adversarial false-hit `0.0` (was
+  `0.3333`), safe formatting hits still pass, verifier p95 `0.010 ms`.
+  `DistilledJudge` gained scalar temperature scaling + split conformal prediction
+  sets; `_judge_eval` uses a 40/20/40 group-disjoint train/cal/test split and fits
+  T on `cal`. Group-disjoint test ECE `0.0012` (raw `0.1940`), 8 test groups /
+  398 rows, conformal coverage `1.0` at alpha `0.1`. This is still a mock
+  mechanism check (lexical `::DEGRADED` signal), not real-model RQ3 evidence.
+  Added model presets for easy GPT-OSS ↔ Qwen swapping (`AEGIS_MODEL_PRESET`,
+  `--preset`, `make ... PRESET=qwen`) including tool agent and BFCL; verified
+  live Qwen `live_check.py` 6/6 and `tool_agent_live.py` PASS. Next: M2 (Step 3).

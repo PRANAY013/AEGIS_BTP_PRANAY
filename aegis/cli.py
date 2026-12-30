@@ -22,7 +22,12 @@ from .embeddings import get_embedder
 from .eval_plane_a import harness_regression, replay_decision_layer, safety_invariants
 from .eval_plane_b import false_hit_eval, quality_eval
 from .gateway import Gateway
-from .judge import DistilledJudge, three_way_eval
+from .judge import (
+    DistilledJudge,
+    conformal_eval,
+    conformal_quantile,
+    three_way_eval,
+)
 from .metrics import compute_kpis
 from . import miner
 from .mock_agent import MockAgent, run_workload
@@ -83,14 +88,91 @@ def _grouped_split(groups: list, seed: int = 42) -> tuple[list[int], list[int]]:
     return dev, test
 
 
+def _grouped_split_three(groups: list, labels: list | None = None, seed: int = 42,
+                         train_frac: float = 0.4, cal_frac: float = 0.2
+                         ) -> tuple[list[int], list[int], list[int]]:
+    """Deterministic GROUP-disjoint train/cal/test split.
+
+    Fractions default to 40/20/40 (the spec's BFCL split). When ``labels`` are
+    supplied, groups containing both classes are spread across all three splits
+    first so train/cal/test each see both classes where possible.
+    """
+    import random
+
+    order = list(dict.fromkeys(groups))
+    rng = random.Random(seed)
+    rng.shuffle(order)
+    n = len(order)
+    if n == 0:
+        return [], [], []
+    if n == 1:
+        return [i for i, g in enumerate(groups) if g == order[0]], [], []
+    if n == 2:
+        return ([i for i, g in enumerate(groups) if g == order[0]],
+                [i for i, g in enumerate(groups) if g == order[1]], [])
+    n_test = max(1, int(round(n * max(0.0, 1.0 - train_frac - cal_frac))))
+    n_cal = max(1, int(round(n * cal_frac)))
+    n_train = n - n_cal - n_test
+    if n_train < 1:
+        n_train = 1
+        n_test = max(1, n - n_train - n_cal)
+    caps = [n_train, n_cal, n_test]
+    assigned: list[list[str]] = [[], [], []]
+
+    mixed: list = []
+    pure: list = []
+    if labels is not None:
+        gl = {g: set() for g in order}
+        for g, y in zip(groups, labels):
+            gl[g].add(int(y))
+        mixed = [g for g in order if len(gl[g]) > 1]
+        pure = [g for g in order if len(gl[g]) <= 1]
+    else:
+        pure = list(order)
+
+    # Spread mixed-class groups round-robin over splits with remaining capacity.
+    rr = 0
+    for g in mixed:
+        for _ in range(3):
+            idx = rr % 3
+            rr += 1
+            if len(assigned[idx]) < caps[idx]:
+                assigned[idx].append(g)
+                break
+    # Fill remaining capacity with the pure groups in shuffled order.
+    pi = 0
+    for idx in range(3):
+        while len(assigned[idx]) < caps[idx] and pi < len(pure):
+            assigned[idx].append(pure[pi])
+            pi += 1
+    if pi < len(pure):  # safety: distribute any leftovers
+        for idx in range(3):
+            while pi < len(pure) and len(assigned[idx]) < caps[idx]:
+                assigned[idx].append(pure[pi])
+                pi += 1
+
+    by_group: dict = {g: [] for g in order}
+    for i, g in enumerate(groups):
+        by_group[g].append(i)
+    out = []
+    for idx in range(3):
+        idxs: list[int] = []
+        for g in assigned[idx]:
+            idxs.extend(by_group[g])
+        out.append(sorted(idxs))
+    return out[0], out[1], out[2]
+
+
 def _judge_eval(config, prompts, seed=42, gold_map=None, groups=None):
     """Distil a local judge from a noisy 'LLM-judge' teacher; score vs GOLD.
 
     Builds a labelled (answer -> good?) dataset from the provider, splits
-    dev/test BY PROMPT GROUP (no identical prompt/intent leaks across sides),
-    trains the student on the TEACHER's (noisy) labels, and reports the
-    three-way kappas. Gold is the exact mock oracle by default, or human labels
-    if `gold_map` is provided. Non-mock providers must supply real gold labels.
+    train/cal/test BY PROMPT GROUP (no identical prompt/intent leaks across
+    sides), trains the student on the TEACHER's (noisy) labels, fits scalar
+    temperature T on the group-disjoint cal split (gold labels), and reports
+    kappas + post-scaling calibration on the held-out test split. Gold is the
+    exact mock oracle by default, or human labels if `gold_map` is provided.
+    Non-mock providers must supply real gold labels.
     """
     import random
 
@@ -134,24 +216,50 @@ def _judge_eval(config, prompts, seed=42, gold_map=None, groups=None):
     # noisy teacher = gold with ~12% label flips (simulates an imperfect LLM judge)
     teacher = [g if rng.random() > 0.12 else 1 - g for g in gold]
 
-    dev, test = _grouped_split(row_groups, seed=seed)
+    train, cal, test = _grouped_split_three(row_groups, labels=gold, seed=seed)
 
     # Small-n guard: a tiny/degenerate TEST split yields a meaningless kappa.
-    if len(test) < 20 or len({gold[i] for i in test}) < 2:
+    if (len(test) < 20 or len({gold[i] for i in test}) < 2
+            or len(train) == 0 or len({gold[i] for i in train}) < 2):
         return None
 
     judge = DistilledJudge(embedder, epochs=config.judge_epochs, lr=config.judge_lr, seed=seed)
-    judge.train([texts[i] for i in dev], [teacher[i] for i in dev])  # student learns from TEACHER
+    judge.train([texts[i] for i in train], [teacher[i] for i in train])  # student learns from TEACHER
+
+    # Pre-scaling calibration on test (diagnostic baseline) and temperature fit on cal.
+    calib_raw = judge.calibration([texts[i] for i in test], [gold[i] for i in test])
+    temperature = judge.fit_temperature(
+        [texts[i] for i in cal], [gold[i] for i in cal]
+    ) if cal else 1.0
 
     student_test = [1 if judge.score(texts[i]) >= 0.5 else 0 for i in test]
     teacher_test = [teacher[i] for i in test]
     gold_test = [gold[i] for i in test]
     kappas = three_way_eval(student_test, teacher_test, gold_test)
     calib = judge.calibration([texts[i] for i in test], gold_test)
+
+    # Split-conformal abstention at alpha=0.1: calibrate nonconformity on cal.
+    alpha = 0.1
+    if cal:
+        cal_probs = judge.score_batch([texts[i] for i in cal])
+        cal_scores = [1.0 - (p if gold[i] == 1 else 1.0 - p)
+                      for p, i in zip(cal_probs, cal)]
+        q_hat = conformal_quantile(cal_scores, alpha=alpha)
+    else:
+        q_hat = 1.0
+    test_probs = judge.score_batch([texts[i] for i in test])
+    conformal = conformal_eval(test_probs, gold_test, q_hat, alpha=alpha)
     return {
         **kappas,
         "calibration": calib,
+        "calibration_raw": calib_raw,
+        "temperature": round(float(temperature), 4),
+        "conformal": conformal,
+        "n_train": len(train),
+        "n_cal": len(cal),
         "n_test": len(test),
+        "n_train_groups": len({row_groups[i] for i in train}),
+        "n_cal_groups": len({row_groups[i] for i in cal}),
         "n_test_groups": len({row_groups[i] for i in test}),
     }
 
