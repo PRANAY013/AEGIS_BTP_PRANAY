@@ -30,3 +30,6 @@ report_presentation_aftifacts/
 .env
 .env.*
 !.env.example
+
+# local agent tooling settings
+.claude/

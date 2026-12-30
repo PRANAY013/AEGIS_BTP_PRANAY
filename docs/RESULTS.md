@@ -1,12 +1,19 @@
 # AEGIS — Results (legacy v1 mock reference)
 
-> **Status (2026-12-29):** The numbers below are **offline MockProvider mechanism
-> results** from v1 and are **not** real-world efficiency claims. They are retained
-> for reproducibility only. Note that `artifacts/kpis.json` on disk is overwritten by
-> `make bench` (its default `n=300, seed=42` matches this table only when mock models
-> `mock-small`/`mock-large` are unpolluted by `.env`). For the current evidence-based
-> status, real Groq checks, and BFCL v3 smoke results, see
-> [STATUS_AUDIT.md](STATUS_AUDIT.md) and [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md).
+> **Status (2026-12-30 errata):** The numbers below are **offline MockProvider
+> mechanism results** from v1 and are **not** real-world efficiency claims. They
+> are retained for reproducibility only. Three v1 figures have since been
+> superseded by measured v2 results (same `bench --n 300 --seed 42` shape):
+> adversarial false-hit **0.3333 → 0.0** (10/40 safe hits, 0 false; Wilson 95%
+> CI [0, 0.2775]) after the ordered-sequence verifier (Step 2); judge ECE
+> **0.1826 → 0.0012** after temperature scaling (raw 0.1940); and the fixed
+> 5 ms hit overhead is replaced by **measured** per-span
+> `Decision.cognitive_latency_ms` (bench p95 ≈ 0.09 ms; break-even ≈ 0.00008).
+> Cost-saved 93.41% / hit-rate 0.9333 are unchanged. For current status see
+> [STATUS_AUDIT.md](STATUS_AUDIT.md), [EXECUTION_PLAN.md](EXECUTION_PLAN.md), and
+> [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md). Note that `artifacts/kpis.json` on disk
+> is overwritten by `make bench` (ignored by git; matches this table only when
+> mock models `mock-small`/`mock-large` are unpolluted by `.env`).
 
 Real numbers from a single deterministic run. Every figure below is copied verbatim
 from `artifacts/kpis.json`; nothing is illustrative. Read [EVALUATION.md](EVALUATION.md)

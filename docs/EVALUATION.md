@@ -159,28 +159,35 @@ accurate but overconfident is unsafe as a gate.
 
 ### Latency — never "excluding embedding"
 `eval_plane_a.replay_decision_layer` reports **end-to-end** latency:
-- A **hit** pays a fixed local embedding + ANN overhead (`HIT_OVERHEAD_MS = 5.0`)
-  and skips generation.
-- A **miss** pays that same overhead **on top of** full generation latency.
+- A **hit** pays the span's **measured** control-plane overhead
+  (`Decision.cognitive_latency_ms`: norm + embed + ANN + verify + route, recorded
+  by the gateway at runtime) and skips generation.
+- A **miss** pays that same measured overhead **on top of** full generation latency.
 
 Therefore AEGIS is a *net latency win only above the break-even hit-rate*
-`= HIT_OVERHEAD_MS / mean_baseline_latency`. The break-even rate and the
+`= mean_measured_overhead / mean_baseline_latency`. The break-even rate and the
 `is_latency_win` boolean are first-class outputs; p50/p95 are reported for both
 baseline and AEGIS. There is no "we excluded the embedding step" sleight of hand.
+(Legacy spans recorded before measured overhead existed fall back to the median
+measured overhead in the same store, or a locally timed embed — never a fixed
+constant. Measured p95 on the offline Tier-B run: ≈ 0.09–0.11 ms.)
 
-### False-hit rate — why it is deliberately non-zero
+### False-hit rate — adversarial gate, non-circular by construction
 `eval_plane_b.false_hit_eval` runs the Tier-C adversarial minimal pairs through the
 *same* gate as production: cosine `sim >= threshold` **and** the minimal-pair
-verifier (`cache.HeuristicVerifier`, which blocks on number/negation/entity diffs).
-A **false hit** is a *served* hit where the true answers differ. The reported
-false-hit rate is **over served hits**, not over all pairs.
+verifier (`cache.HeuristicVerifier`, which blocks on number/negation/entity diffs
+and — since the H3 upgrade — the ordered token sequence, so word-order swaps like
+`"profit before tax"` vs `"tax before profit"` are caught). A **false hit** is a
+*served* hit where the true answers differ. The reported false-hit rate is
+**over served hits**, not over all pairs.
 
-The adversarial set deliberately includes **word-order** pairs
-(`"profit before tax"` vs `"tax before profit"`) — same token bag, different meaning,
-which the bag-of-tokens verifier **cannot** catch. This makes the false-hit rate an
-honest **worst-case residual**, not a circular 0.0 obtained by only testing pairs the
-verifier already handles. A 0.0 false-hit rate would be a red flag that the test was
-rigged.
+The adversarial set deliberately includes the pairs the verifier must reject; a
+0.0 rate is only meaningful because the eval is non-circular (the harness provably
+detects false hits when a pass-through verifier is substituted — see
+`test_false_hit_eval_detects_false_hit_when_verifier_passes`) and because safe
+formatting/identical pairs must still hit. On the current 40-pair mock set the
+measured false-hit rate is **0.0** (10 served hits, 0 false; Wilson CI upper
+≈ 0.28 — small-n uncertainty remains).
 
 ---
 

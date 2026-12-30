@@ -9,7 +9,7 @@ unless it moves a §12 headline metric or is required for correctness/safety."
 
 ## Done / complete
 
-All six v1 modules are built, wired, and tested — 188 tests pass (1 skipped), all
+All six v1 modules are built, wired, and tested — 227 tests pass (1 skipped), all
 offline and deterministic; hardened through five independent adversarial-review passes.
 Gate-0 correctness/hygiene from the v2 spec is complete, and live Groq + simple tool
 agent + BFCL v3 smoke paths are working; see [STATUS_AUDIT.md](STATUS_AUDIT.md) for
@@ -28,8 +28,8 @@ for the new live paths.
 | **Statistical protocol** | Bootstrap CIs, paired bootstrap, Cohen's κ, Holm-Bonferroni — pure numpy (`stats.py`) |
 | **Local-LLM provider** | `providers.LocalLLMProvider` — zero-cost Ollama/LM Studio/llama.cpp/vLLM path, unit-tested against a fake server (no network) |
 | **Gold-label plumbing** | `gold.py`; three-way judge eval (student/teacher/gold) + ECE/Brier |
-| **Honest false-hit** | Non-zero adversarial worst-case incl. word-order residual |
-| **Honest latency** | End-to-end p50/p95 + break-even hit-rate, embedding overhead never excluded (labelled *modelled* offline) |
+| **Honest false-hit** | Adversarial worst-case measured honestly (0.0 on the 40-pair mock set post-H3 ordered-sequence verifier; non-circularity guarded by test) |
+| **Honest latency** | End-to-end p50/p95 + break-even hit-rate, embedding overhead never excluded (measured per-span since M2; generation latency still mock-modelled offline) |
 | **CLI `sweep`** | Multi-seed (≥10), corpus varied per seed, across-seed t-based 95% CI (`cli.py`) |
 | **Gateway hardening** | HTTP input validation (400/413), `/admin/policies` bearer auth (401), Prometheus `/metrics` + JSON `/stats`, structured logging, `fail_open_rate` alerting |
 | **Config robustness** | env overlay (`AEGIS_*`), per-field type coercion, clear errors on malformed TOML/JSON |
@@ -102,9 +102,12 @@ threatens local-first / zero-runtime-cost / no-overengineering.
    *Principle risk:* low if kept behind the shadow→A/B→enforce gate; do **not** allow
    silent hot-path mutation.
 
-6. **Richer verifier (cross-encoder / NLI).**
-   *Adds:* would catch the word-order and subtler semantic minimal pairs the current
-   bag-of-tokens verifier misses, lowering the 0.33 adversarial false-hit rate.
+6. **Richer verifier (cross-encoder / NLI).** *(Partly done 2026-12-30: the
+   Stage-1 ordered-sequence verifier now catches word-order pairs; mock
+   false-hit 0.0. A Stage-2 NLI verifier remains a possible hardening for
+   subtler paraphrase traps on real traffic.)*
+   *Adds:* would catch the word-order and subtler semantic minimal pairs the original
+   bag-of-tokens verifier missed (v1 false-hit 0.33).
    *Effort:* medium (add a small NLI/cross-encoder, keep it CPU).
    *Principle risk:* medium — a cross-encoder per semantic hit adds latency and a
    model dependency on the hot path; must stay under the break-even budget and remain

@@ -1,3 +1,11 @@
+> **SUPERSEDED (2026-12-30):** This is the dated v1 report. Its verifier and
+> latency figures (false-hit 0.33, fixed 5 ms overhead, break-even 0.006) were
+> superseded by the Step 2/M2 measurements: false-hit 0.0 on the same 40-pair
+> mock set, measured control-plane overhead p95 ≈ 0.09 ms. See
+> [RESULTS.md](RESULTS.md) errata, [STATUS_AUDIT.md](STATUS_AUDIT.md), and
+> [EXECUTION_PLAN.md](EXECUTION_PLAN.md) for current numbers. Retained as the
+> v1 delivery record; do not cite its figures as current.
+
 # AEGIS — Agent Efficiency, Graph-Intelligence & Scoring
 ### A local-first, zero-runtime-LLM platform for making agents cheaper and more reliable, proven with a deterministic eval loop
 

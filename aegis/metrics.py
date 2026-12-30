@@ -221,11 +221,14 @@ def compute_kpis(baseline_store, treatment_store, gateway_metrics: dict | None =
             "break_even_hit_rate": float(plane_a.get("break_even_hit_rate", 0.0)),
             "is_latency_win": bool(plane_a.get("is_latency_win", False)),
             "modeled": True,
-            "note": ("MODELED -- replay uses a fixed per-hit overhead estimate (the "
-                     "live gateway measures the real value); not prompt-length-dependent. "
-                     "End-to-end, embedding NOT excluded: a HIT pays that overhead only; a "
-                     "MISS pays it ON TOP OF full generation latency -- so AEGIS is a net "
-                     "latency win only above break_even_hit_rate (DESIGN.md §11.8)."),
+            "overhead_p95_ms": float(plane_a.get("overhead_p95_ms", 0.0)),
+            "note": ("Generation latency is MockProvider-MODELED; control-plane "
+                     "overhead is MEASURED (each span's recorded Decision."
+                     "cognitive_latency_ms, replayed by Plane A). End-to-end, "
+                     "embedding NOT excluded: a HIT pays that overhead only; a "
+                     "MISS pays it ON TOP OF full generation latency -- so AEGIS "
+                     "is a net latency win only above break_even_hit_rate "
+                     "(DESIGN.md §11.8)."),
         }
 
     # --- false-hit rate (semantic-cache correctness risk) ---
