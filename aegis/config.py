@@ -65,6 +65,14 @@ _ENV_OVERLAY = {
     "AEGIS_SMALL_BASE_URL": "small_base_url",
     "AEGIS_LARGE_BASE_URL": "large_base_url",
     "AEGIS_COGNITIVE_BUDGET_MS": "cognitive_budget_ms",
+    "AEGIS_ATP_MODEL_PATH": "atp_model_path",
+    "AEGIS_EXPERIENCE_PATH": "experience_path",
+    "AEGIS_GER_ENFORCE": "ger_enforce",
+    "AEGIS_AGENT_TIERING": "agent_tiering",
+    "AEGIS_AGENT_MIN_PROMOTE": "agent_min_promote",
+    "AEGIS_AGENT_PROMOTE_LCB": "agent_promote_lcb",
+    "AEGIS_AGENT_MIN_PROBATION": "agent_min_probation",
+    "AEGIS_AGENT_PROBATION_RATE": "agent_probation_rate",
     "AEGIS_MODEL_PRESET": "model_preset",
     "AEGIS_CACHE_STORE": "cache_store",
     "AEGIS_REDIS_URL": "redis_url",
@@ -208,9 +216,19 @@ class AegisConfig:
     # --- cognitive control-plane budget (DESIGN.md §6.1) ---
     cognitive_budget_ms: float = 15.0
 
-    # --- router ---
-    router: str = "heuristic"       # "heuristic" (default) | "judge_gated" | "learned"(stretch)
+    # --- router & M3 ATP / GER ---
+    router: str = "heuristic"       # "heuristic" | "judge_gated" | "atp_conformal"
     router_escalate_on_uncertainty: bool = True
+    atp_model_path: str = ""        # trained TrajectoryPredictor JSON (fail-closed if absent)
+    experience_path: str = ""       # ExperienceStore JSON for GER
+    ger_enforce: bool = False       # shadow-only by default (M3 gate)
+    # deterministic agent promotion / quarantine (reputation.py)
+    agent_tiering: bool = True
+    agent_recent_limit: int = 50    # completed traces in the rolling window
+    agent_min_promote: int = 8      # clean traces required before promotion
+    agent_promote_lcb: float = 0.65  # Wilson 95% LCB threshold for TRUSTED
+    agent_min_probation: int = 5    # traces before low-rate demotion can fire
+    agent_probation_rate: float = 0.5  # clean-success rate below which -> PROBATION
 
     # --- policy engine ---
     policy_path: str = "artifacts/policies.json"

@@ -11,7 +11,7 @@ is treated as a real-world result.
 |---|---|---|
 | **M1 · Gate-0 Correctness & Hygiene** | **Done** | `f092a75`, `998fa62`, `c0edc62`; 188 passed / 1 skipped offline (`pytest -o addopts=""`); `scripts/live_check.py` 6/6 on Groq before free-tier throttling; labelled oracle path + `--strict` fail-loud |
 | **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (227 passed / 1 skipped); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
-| **M3 · ATP + GER Closed Loop** | **Not started** | `aegis/predictor.py` and `aegis/experience.py` do not exist; `SCHEMA_VERSION = 1` (`aegis/schema.py`); no `ACTION_ENRICH`, no ATP/GER stages (measured `cognitive_latency_ms` + `atp_ms`/`ger_ms` slots now exist from M2), no `<= 96`-token lesson compiler. |
+| **M3 · ATP + GER Closed Loop** | **Core done (2026-12-30)** | Schema v2 + WAL additive migration (`SCHEMA_VERSION = 2`); `aegis/predictor.py` (WL/dyn/embedding prefix featurizer, multi-head logistic ATP, temperature + split-conformal, leakage audit); `aegis/experience.py` (partitioned cross-trace contrastive GER, fail-closed ≤96-token `LessonCompiler`, pre-enrichment cache keys); `aegis/reputation.py` (deterministic Wilson-LCB agent promotion/quarantine). 300-trace Tier-B mock: leakage audit ok, ATP p95 ≈0.08 ms, gateway cognitive p95 0.432 ms (budget 15 ms, 0 overruns). Caveats: mock ECE_test 0.069 (CLI 0.05 gate not met, exits non-zero), conformal coverage 0.883 vs 0.90 nominal, GER 7 lessons (single-agent workload hits the 25/agent cap). Mechanism check only — no real-model ATP/GER evidence until Steps 5–6. |
 | **M4 · Real-Benchmark Ablations & Paper** | **Smoke only** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. No ≥250-case test split, no ≥10-seed sweep on real benchmarks, no B0–B5 arms, no updated paper results. |
 
 So the honest step is: **Gate-0 complete; live plumbing proven; v2 research pillars and
@@ -159,3 +159,24 @@ overhead budget cannot be attributed honestly.
   not a fixed 0. Next: M3 ATP + GER (Step 4), now unblocked because measured
   stage timings (`norm/embed/ann/verify/route`, `atp_ms=0`/`ger_ms=0`
   placeholders) exist in `Decision`.
+- **2026-12-30 — M3 (Step 4) core complete, after audit/repair.** The first M3
+  draft landed broken (11 failing tests, wrong fingerprint semantics, GER that
+  could only contrast within a single trace). Repaired contract-by-contract:
+  dict/`ChatRequest` fingerprints unified in `aegis/normalize.py` (missing
+  params take `ChatRequest` defaults); predictor `load()` reconstructs the
+  saved embedder dimension (shape can never drift); untrained/uncalibrated
+  predictors fail closed (zero probs, `("large",)` set, no fabricated timings);
+  GER divergence is now cross-trace (motif → continuations across completed
+  traces, Wilson-LCB gap); duplicated sigmoid/conformal/Wilson primitives
+  consolidated into `judge.py`/`stats.py`. Added deterministic agent
+  promotion/quarantine (`reputation.py`): security flag or clean-success
+  < 0.5 (≥5 traces) → probation (large-only, exact-only cache, no down-route,
+  no GER, GER admission blocked); ≥8 clean traces with Wilson LCB ≥ 0.65 →
+  trusted. Evidence: suite **246 passed / 1 skipped**; 300-trace Tier-B mock
+  run — leakage audit ok (temporal/task/enrichment), ATP p95 ≈0.08 ms,
+  gateway cognitive p95 0.432 ms, 0 budget overruns, WAL on; ATP ECE_test
+  0.069 (above the CLI's strict 0.05 gate — disclosed, not tuned away on mock
+  labels), conformal coverage 0.883 at α=0.1; GER 7 lessons / 25 admitted
+  (275 rejected by the per-agent cap on this single-agent mock workload).
+  Seeded-store spot check: good agent → trusted, failing agent → probation,
+  security-flag agent → probation immediately. Next: M4 (Steps 5–6).

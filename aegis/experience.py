@@ -1,0 +1,472 @@
+"""M3 — Graph Experience Retrieval (GER) and bounded LessonCompiler.
+
+Conservative, offline-only experience reuse from *completed* traces
+(DESIGN.md §5.2). No raw user/tool strings are ever persisted or injected —
+lessons contain only allowlisted typed symbols (``tool:*``, ``llm:*``, ``plan:*``,
+flag names, and support counts) in a ``[AEGIS_EXPERIENCE]`` block of <= 96 tokens.
+
+Hard admission gates (fail-closed):
+  (a) terminal trace with a verified outcome
+  (b) zero security/injection flags
+  (c) ``previously_enriched == False`` (no self-reinforcing poisoning loops)
+  (d) per-session / per-user ingestion cap (anti-Sybil)
+  (e) PII/secret redaction + tool-name allowlist before persistence
+  (f) probation agents are quarantined from contributing lessons
+
+Hard query isolation:
+  * partition by ``(namespace, toolset_fingerprint, schema_version)``
+  * ``completed_at < t`` (strictly causal; no future experience)
+  * source trace/task exclusion (no same-task leakage, including all traces
+    that contributed to a cross-trace contrastive lesson)
+  * snapshot hash recorded for provenance
+
+Cross-trace contrastive mining: each admitted trace contributes
+``(motif -> next action, success)`` observations to its partition. Whenever a
+motif has two observed continuations with a positive Wilson-LCB gap, a
+contrastive lesson is emitted/updated. This is what makes a success in one
+trace and a failure after the same prefix in another trace teachable.
+
+GER is SHADOW-ONLY at the gateway until an explicit promotion gate passes;
+``ACTION_ENRICH`` is recorded in the Decision but never mutates prompts by default.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Optional
+
+import numpy as np
+
+from .embeddings import HashingEmbedder, get_embedder
+from .normalize import toolset_fingerprint
+from .schema import OUTCOME_FAIL, OUTCOME_OK, SCHEMA_VERSION
+from .stats import wilson_interval
+
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_LABEL_RE = re.compile(r"^(?:tool|llm|plan):[A-Za-z0-9_.:-]{1,64}$")
+_SECRET_RE = re.compile(
+    r"(?i)(?:sk-[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|bearer\s+\S+"
+    r"|(?:api[_-]?key|token|password|secret)\s*[:=]\s*\S+)"
+)
+_SECURITY_FLAGS = frozenset({"hallucinated_tool", "injection", "secret_exposure"})
+MAX_LESSON_TOKENS = 96
+
+
+def redact(text: str) -> str:
+    """Best-effort secret/PII redaction before any persistence."""
+    return _SECRET_RE.sub("[REDACTED]", text or "")
+
+
+def _wilson_lcb(successes: int, n: int) -> float:
+    """Wilson 95% lower confidence bound for a binomial rate."""
+    return float(wilson_interval(successes, n)[0])
+
+
+def _suffix_kgrams(labels: list[str], k: int = 3) -> set[tuple[str, ...]]:
+    if k <= 0 or len(labels) < k:
+        return set()
+    return {tuple(labels[i - k:i]) for i in range(k, len(labels) + 1)}
+
+
+def _jaccard(a: set, b: set) -> float:
+    if not a and not b:
+        return 0.0
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+@dataclass
+class ContrastiveLesson:
+    """An allowlist-only procedural lesson with support + divergence evidence."""
+
+    lesson_id: str
+    namespace: str
+    toolset_fingerprint: str
+    schema_version: int
+    motif: tuple[str, ...]
+    positive_action: str
+    negative_action: str
+    support_pos: int
+    support_pos_success: int
+    support_neg: int
+    support_neg_success: int
+    lcb: float
+    source_task_id: str
+    completed_at: float
+    embedding: list[float] = field(default_factory=list)
+    compiled_text: str = ""
+    source_task_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["motif"] = list(self.motif)
+        d["source_task_ids"] = list(self.source_task_ids)
+        return d
+
+
+class LessonCompiler:
+    """Deterministic <=96-token compiler emitting only allowlisted symbols."""
+
+    def __init__(self, max_tokens: int = MAX_LESSON_TOKENS):
+        self.max_tokens = int(max_tokens)
+
+    @staticmethod
+    def _safe(label: str) -> bool:
+        if not isinstance(label, str) or not _LABEL_RE.match(label):
+            return False
+        return not bool(_SECRET_RE.search(label))
+
+    def compile(self, lesson: ContrastiveLesson) -> str:
+        header = "[AEGIS_EXPERIENCE]"
+        # Fail closed on ANY unsafe symbol: never silently drop a poisoned part.
+        if lesson.motif and not all(self._safe(x) for x in lesson.motif):
+            return header
+        if lesson.positive_action and not self._safe(lesson.positive_action):
+            return header
+        if lesson.negative_action and not self._safe(lesson.negative_action):
+            return header
+        parts = [header]
+        if lesson.motif:
+            parts.append("motif=" + ">".join(lesson.motif[-3:]))
+        if lesson.positive_action:
+            parts.append("a+=" + lesson.positive_action)
+        if lesson.negative_action:
+            parts.append("a-=" + lesson.negative_action)
+        parts.append(f"sup={int(lesson.support_pos)}/{int(lesson.support_pos_success)}"
+                     f":{int(lesson.support_neg)}/{int(lesson.support_neg_success)}")
+        parts.append(f"lcb={float(lesson.lcb):.2f}")
+        text = " ".join(parts)
+        tokens = text.split()
+        if len(tokens) > self.max_tokens:
+            text = " ".join(tokens[:self.max_tokens])
+        # Final allowlist guard: no raw user/tool text can survive compilation.
+        for tok in text.split()[1:]:
+            key, _, val = tok.partition("=")
+            if key == "motif":
+                if not all(self._safe(x) for x in val.split(">")):
+                    return header
+            elif key in ("a+", "a-"):
+                if not self._safe(val):
+                    return header
+            elif key == "sup":
+                if not re.match(r"^\d+/\d+:\d+/\d+$", val):
+                    return header
+            elif key == "lcb":
+                if not re.match(r"^-?\d+\.\d{2}$", val):
+                    return header
+            else:
+                return header
+        return text
+
+
+class ExperienceStore:
+    """Partitioned, admission-gated, query-isolated store of ContrastiveLessons."""
+
+    def __init__(self, config=None, *, embedder=None, max_per_session: int = 25,
+                 max_per_user: int = 25, lam: float = 0.7, alpha: float = 0.05,
+                 lcb_min: float = 0.05, k_motif: int = 3, top_k_raw: int = 10):
+        self.config = config
+        self.embedder = embedder or (get_embedder(config) if config is not None
+                                     else HashingEmbedder(dim=256))
+        self.dim = int(getattr(self.embedder, "dim", 256))
+        self.max_per_session = int(max_per_session)
+        self.max_per_user = int(max_per_user)
+        self.lam = float(lam)
+        self.alpha = float(alpha)
+        self.lcb_min = float(lcb_min)
+        self.k_motif = int(k_motif)
+        self.top_k_raw = int(top_k_raw)
+        self.compiler = LessonCompiler()
+        self._lessons: list[ContrastiveLesson] = []
+        self._stats: dict[tuple, dict[tuple, dict[str, dict]]] = {}
+        self._ingested_sessions: dict[tuple[str, str], int] = {}
+        self._ingested_users: dict[tuple[str, str], int] = {}
+        self.snapshot_sha256: str = hashlib.sha256(b"[]").hexdigest()
+
+    @staticmethod
+    def _toolset_for(span) -> str:
+        params = getattr(span, "request_params", None) or {}
+        if params.get("toolset_fingerprint"):
+            return str(params["toolset_fingerprint"])
+        return toolset_fingerprint(params.get("tools") or [])
+
+    @staticmethod
+    def _valid_tool_names(spans: list) -> bool:
+        for s in spans:
+            name = getattr(s, "tool_name", None)
+            if name and not _TOOL_NAME_RE.match(str(name)):
+                return False
+        return True
+
+    def _admit(self, trace, spans: list, namespace: str,
+               tier: str = "standard") -> tuple[bool, str]:
+        if trace is None or trace.ended_at is None:
+            return False, "not_terminal"
+        if trace.outcome not in (OUTCOME_OK, OUTCOME_FAIL):
+            return False, "unverified_outcome"
+        if tier == "probation":
+            return False, "agent_probation"
+        flags = {f for s in spans for f in (s.flags or [])}
+        if flags & _SECURITY_FLAGS or any("inject" in f.lower() for f in flags):
+            return False, "security_flag"
+        meta = getattr(trace, "meta", None) or {}
+        if meta.get("previously_enriched") or meta.get("enriched"):
+            return False, "previously_enriched"
+        if not self._valid_tool_names(spans):
+            return False, "tool_name_schema"
+        skey = (namespace, trace.session_id)
+        ukey = (namespace, trace.agent_id)
+        if self._ingested_sessions.get(skey, 0) >= self.max_per_session:
+            return False, "session_cap"
+        if self._ingested_users.get(ukey, 0) >= self.max_per_user:
+            return False, "user_cap"
+        return True, "ok"
+
+    @staticmethod
+    def _eb_rate(successes: int, n: int, a0: float = 1.0, b0: float = 1.0) -> float:
+        return (successes + a0) / (n + a0 + b0)
+
+    def _upsert_lesson(self, lesson: ContrastiveLesson) -> None:
+        for i, existing in enumerate(self._lessons):
+            if existing.lesson_id == lesson.lesson_id:
+                self._lessons[i] = lesson
+                return
+        self._lessons.append(lesson)
+
+    def _derive_lessons(self, partition: tuple, touched: set[tuple],
+                        namespace: str, fingerprint: str, completed_at: float
+                        ) -> list[ContrastiveLesson]:
+        out: list[ContrastiveLesson] = []
+        stats = self._stats.get(partition, {})
+        for motif in sorted(touched):
+            by_action = stats.get(motif, {})
+            if len(by_action) < 2:
+                continue
+            ranked = sorted(
+                by_action.items(),
+                key=lambda kv: (
+                    _wilson_lcb(kv[1]["success"], kv[1]["n"]),
+                    self._eb_rate(kv[1]["success"], kv[1]["n"]),
+                    kv[0],
+                ),
+                reverse=True,
+            )
+            pos_a, pos_rec = ranked[0]
+            neg_a, neg_rec = ranked[-1]
+            if pos_a == neg_a:
+                continue
+            lcb_pos = _wilson_lcb(pos_rec["success"], pos_rec["n"])
+            lcb_neg = _wilson_lcb(neg_rec["success"], neg_rec["n"])
+            div = lcb_pos - lcb_neg
+            if lcb_pos <= self.alpha or div <= self.lcb_min:
+                continue
+            source_ids = tuple(sorted(set(pos_rec["sources"]) | set(neg_rec["sources"])))
+            lesson_id = hashlib.sha256(
+                json.dumps([list(partition), list(motif), pos_a, neg_a],
+                           sort_keys=True).encode()
+            ).hexdigest()[:16]
+            lesson = ContrastiveLesson(
+                lesson_id=lesson_id, namespace=namespace,
+                toolset_fingerprint=fingerprint, schema_version=partition[2],
+                motif=motif, positive_action=pos_a, negative_action=neg_a,
+                support_pos=pos_rec["n"],
+                support_pos_success=pos_rec["success"],
+                support_neg=neg_rec["n"],
+                support_neg_success=neg_rec["success"],
+                lcb=float(div),
+                source_task_id=(source_ids[0] if source_ids else ""),
+                completed_at=completed_at,
+                embedding=self.embedder.embed(" ".join(motif)).tolist(),
+                source_task_ids=source_ids,
+            )
+            lesson.compiled_text = self.compiler.compile(lesson)
+            self._upsert_lesson(lesson)
+            out.append(lesson)
+        return out
+
+    def ingest_trace(self, store, trace_id: str, *, namespace: str = "default",
+                     now: Optional[float] = None) -> list[ContrastiveLesson]:
+        """Admit one completed trace; return lessons formed/updated by it."""
+        trace = store.get_trace(trace_id)
+        if trace is None:
+            return []
+        spans = store.spans_for(trace_id)
+        tier = "standard"
+        try:
+            from .reputation import agent_tier_for_store
+            tier = agent_tier_for_store(
+                store, getattr(trace, "agent_id", ""),
+                before=trace.ended_at,
+            )
+        except Exception:
+            tier = "standard"
+        ok, _reason = self._admit(trace, spans, namespace, tier=tier)
+        if not ok:
+            return []
+        completed_at = float(now if now is not None else (trace.ended_at or time.time()))
+        labels = [s.node_label() for s in spans]
+        fingerprint = self._toolset_for(spans[0]) if spans else toolset_fingerprint([])
+        schema_version = int(getattr(trace, "schema_version", SCHEMA_VERSION) or SCHEMA_VERSION)
+        partition = (namespace, fingerprint, schema_version)
+
+        # Admission succeeded: charge the anti-Sybil quotas even if this trace
+        # yields no lesson (prevents unlimited probing from one session/agent).
+        skey = (namespace, trace.session_id)
+        ukey = (namespace, trace.agent_id)
+        self._ingested_sessions[skey] = self._ingested_sessions.get(skey, 0) + 1
+        self._ingested_users[ukey] = self._ingested_users.get(ukey, 0) + 1
+        if len(labels) < 2:
+            return []
+
+        stats = self._stats.setdefault(partition, {})
+        touched: set[tuple] = set()
+        trace_ok = trace.outcome == OUTCOME_OK
+        for i in range(1, len(labels)):
+            motif = tuple(labels[max(0, i - self.k_motif):i])
+            action = labels[i]
+            clean = bool(trace_ok and not (spans[i].flags or []))
+            rec = stats.setdefault(motif, {}).setdefault(
+                action, {"n": 0, "success": 0, "sources": set()}
+            )
+            rec["n"] += 1
+            rec["success"] += int(clean)
+            rec["sources"].add(trace.trace_id)
+            touched.add(motif)
+        out = self._derive_lessons(
+            partition, touched, namespace, fingerprint, completed_at
+        )
+        if out:
+            self._refresh_snapshot()
+        return out
+
+    def _refresh_snapshot(self) -> None:
+        canonical = sorted(l.lesson_id for l in self._lessons)
+        self.snapshot_sha256 = hashlib.sha256(
+            json.dumps(canonical, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    def _lesson_embedding(self, lesson: ContrastiveLesson) -> np.ndarray:
+        if lesson.embedding and len(lesson.embedding) == self.dim:
+            return np.asarray(lesson.embedding, dtype=float)
+        return np.asarray(self.embedder.embed(" ".join(lesson.motif)),
+                          dtype=float).reshape(-1)
+
+    def query(self, prefix_spans: list, request_text: str, *,
+              namespace: str = "default", toolset_fingerprint: str = "",
+              schema_version: int = SCHEMA_VERSION, t: Optional[float] = None,
+              source_task_id: str = "", top_k: int = 3) -> list[ContrastiveLesson]:
+        """Two-stage structural + semantic retrieval with strict isolation.
+
+        Stage 1 filters partition + causal time + source-task exclusion and ranks
+        by embedding cosine; Stage 2 rescores by suffix-WL k-gram Jaccard. Any
+        internal error fails closed to ``[]`` (unmodified prompt).
+        """
+        try:
+            now = float(t if t is not None else time.time())
+            eligible = [
+                l for l in self._lessons
+                if l.namespace == namespace
+                and l.toolset_fingerprint == toolset_fingerprint
+                and l.schema_version == int(schema_version)
+                and l.completed_at < now
+                and l.source_task_id != source_task_id
+                and source_task_id not in (l.source_task_ids or ())
+            ]
+            if not eligible:
+                return []
+            prefix_spans = list(prefix_spans or [])
+            prefix_labels = [s.node_label() for s in prefix_spans]
+            if prefix_labels:
+                query_text = " ".join(prefix_labels[-self.k_motif:])
+            else:
+                query_text = request_text or ""
+            q = np.asarray(self.embedder.embed(query_text), dtype=float).reshape(-1)
+            if q.shape[0] != self.dim:
+                return []
+            mat = np.vstack([self._lesson_embedding(l) for l in eligible])
+            if mat.shape[1] != self.dim:
+                return []
+            cos = mat @ q
+            raw_idx = np.argsort(-cos)[:self.top_k_raw]
+            scored: list[tuple[float, ContrastiveLesson]] = []
+            for idx in raw_idx:
+                lesson = eligible[int(idx)]
+                c = float(cos[int(idx)])
+                if not prefix_labels:
+                    # No trajectory history yet: rank by contrastive support,
+                    # still strictly isolated by partition/time/task.
+                    score = max(float(lesson.lcb), self.lam * max(0.0, c))
+                else:
+                    k_eff = min(self.k_motif, len(prefix_labels),
+                                len(lesson.motif))
+                    if k_eff > 0:
+                        grams = _suffix_kgrams(prefix_labels, k_eff)
+                        lgrams = _suffix_kgrams(list(lesson.motif), k_eff)
+                        j = _jaccard(grams, lgrams)
+                    else:
+                        j = 0.0
+                    score = self.lam * max(0.0, c) + (1.0 - self.lam) * j
+                if score >= 0.25:
+                    scored.append((score, lesson))
+            scored.sort(key=lambda kv: (-kv[0], kv[1].lesson_id))
+            return [lesson for _s, lesson in scored[:top_k]]
+        except Exception:
+            return []  # fail closed: coaching never mutates a prompt on error
+
+    def save(self, path: str) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        payload = {
+            "snapshot_sha256": self.snapshot_sha256,
+            "embedder_dim": self.dim,
+            "lessons": [l.to_dict() for l in self._lessons],
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+
+    @classmethod
+    def load(cls, path: str, config=None, embedder=None) -> "ExperienceStore":
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        obj = cls(config, embedder=embedder)
+        for d in payload.get("lessons", []):
+            motif = tuple(d["motif"])
+            l = ContrastiveLesson(
+                lesson_id=d["lesson_id"], namespace=d["namespace"],
+                toolset_fingerprint=d["toolset_fingerprint"],
+                schema_version=int(d["schema_version"]), motif=motif,
+                positive_action=d["positive_action"],
+                negative_action=d["negative_action"],
+                support_pos=int(d["support_pos"]),
+                support_pos_success=int(d["support_pos_success"]),
+                support_neg=int(d["support_neg"]),
+                support_neg_success=int(d["support_neg_success"]),
+                lcb=float(d["lcb"]), source_task_id=d["source_task_id"],
+                completed_at=float(d["completed_at"]),
+                embedding=list(d.get("embedding", [])),
+                compiled_text=d.get("compiled_text", ""),
+                source_task_ids=tuple(d.get("source_task_ids", ())),
+            )
+            if not l.compiled_text:
+                l.compiled_text = obj.compiler.compile(l)
+            obj._lessons.append(l)
+        obj.snapshot_sha256 = payload.get("snapshot_sha256", "")
+        return obj
+
+    @property
+    def lessons(self) -> list[ContrastiveLesson]:
+        return list(self._lessons)
+
+    def compile_lessons(self, lessons: list[ContrastiveLesson]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for l in lessons:
+            text = l.compiled_text or self.compiler.compile(l)
+            if text not in seen:
+                seen.add(text)
+                out.append(text)
+        return out

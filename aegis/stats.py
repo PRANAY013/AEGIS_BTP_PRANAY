@@ -8,7 +8,27 @@ functions are deterministic given `seed` so a benchmark run reproduces exactly.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
+
+
+def wilson_interval(successes: int, n: int, z: float = 1.959963984540054
+                    ) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion (95% by default).
+
+    Preferred over the normal approximation for small n and extreme rates: it
+    stays inside [0, 1] and does not collapse to a zero-width CI at p in {0, 1}.
+    Used by both metrics CIs and deterministic agent-tier scoring.
+    """
+    if n <= 0:
+        return 0.0, 0.0
+    p = successes / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z / denom) * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
+    return max(0.0, center - half), min(1.0, center + half)
 
 
 def _cluster_boot_means(d: np.ndarray, clusters: np.ndarray, iters: int, seed: int) -> np.ndarray:

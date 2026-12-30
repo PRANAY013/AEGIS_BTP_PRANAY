@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # --- Span kinds (nodes in the trajectory graph) ---
 KIND_LLM = "llm"
@@ -36,6 +36,18 @@ ALL_FLAGS = [
     FLAG_LOW_QUALITY,
 ]
 
+# --- Trajectory edge transition types (DESIGN.md §7 schema v2) ---
+TRANSITION_NEXT = "next"
+TRANSITION_RETRY = "retry"
+TRANSITION_ESCALATE = "escalate"
+TRANSITION_DIVERGES_TO = "diverges_to"
+ALL_TRANSITIONS = [
+    TRANSITION_NEXT,
+    TRANSITION_RETRY,
+    TRANSITION_ESCALATE,
+    TRANSITION_DIVERGES_TO,
+]
+
 # --- Cache decision results ---
 CACHE_EXACT_HIT = "exact_hit"
 CACHE_SEMANTIC_HIT = "semantic_hit"
@@ -50,11 +62,14 @@ ACTION_CACHE_ELIGIBLE = "cache-eligible"
 ACTION_DOWNROUTE = "downroute"
 ACTION_PRUNE_RECOMMEND = "prune-recommend"
 ACTION_RISK_FLAG = "risk-flag"
+# GER coaching is SHADOW-ONLY in M3 (never mutates prompts by default).
+ACTION_ENRICH = "enrich"
 ALL_ACTIONS = [
     ACTION_CACHE_ELIGIBLE,
     ACTION_DOWNROUTE,
     ACTION_PRUNE_RECOMMEND,
     ACTION_RISK_FLAG,
+    ACTION_ENRICH,
 ]
 
 
@@ -86,6 +101,12 @@ class Span:
     latency_ms: float = 0.0
     ts: float = field(default_factory=time.time)
     flags: list[str] = field(default_factory=list)
+    # schema v2 (additive; older rows default cleanly)
+    step_idx: int = 0
+    tool_calls: list = field(default_factory=list)
+    tool_call_id: Optional[str] = None
+    state_hash: Optional[str] = None
+    origin_route: Optional[str] = None
 
     def node_label(self) -> str:
         """Typed label used as the trajectory-graph node identity by M3."""
@@ -103,7 +124,8 @@ class Edge:
     trace_id: str
     from_span: str
     to_span: str
-    transition_type: str = "next"
+    transition_type: str = TRANSITION_NEXT
+    weight: float = 1.0
 
 
 @dataclass
@@ -142,3 +164,9 @@ class Decision:
     cognitive_latency_ms: float = 0.0
     budget_exceeded: bool = False
     stage_latency_ms: dict = field(default_factory=dict)
+    # schema v2 ATP / GER decision fields (all nullable/additive)
+    origin_route: Optional[str] = None
+    atp_risk_score: Optional[float] = None
+    atp_small_prob: Optional[float] = None
+    atp_conformal_set: Optional[list] = None
+    ger_lesson_ids: list = field(default_factory=list)

@@ -21,22 +21,31 @@ FastAPI and is never required by the core tests.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from .ann import get_index
 from .cache import ExactCache, HeuristicVerifier, SemanticCache
 from .embeddings import get_embedder
-from .normalize import cache_scope, exact_key, request_fingerprint, semantic_text
+from .normalize import (
+    cache_scope, exact_key, request_fingerprint, semantic_text, toolset_fingerprint,
+)
 from .policy import PolicyEngine
+from .predictor import TrajectoryPredictor
+from .experience import MAX_LESSON_TOKENS, ExperienceStore
 from .providers import (
     ChatRequest,
     ChatResponse,
     ProviderError,
     content_to_text,
     get_provider,
+)
+from .reputation import (
+    PROBATION, STANDARD, AgentTier,
+    agent_tier_for_store, evaluate_agent_tier,
 )
 from .router import get_router
 from .schema import (
@@ -46,6 +55,7 @@ from .schema import (
     KIND_LLM,
     ROUTE_LARGE,
     ROUTE_SMALL,
+    SCHEMA_VERSION,
     Decision,
     Span,
     new_id,
@@ -72,9 +82,15 @@ class ChatResult:
     fail_open: bool
     policy_applied: Optional[str]   # comma-joined applied policy ids, or None
     origin_route: Optional[str] = None  # route that originally produced a cache hit
+    ger_lessons: list = field(default_factory=list)  # compiled lessons (shadow unless ger_enforce)
+    ger_lesson_ids: list = field(default_factory=list)
+    atp_risk_score: Optional[float] = None
+    atp_small_prob: Optional[float] = None
+    atp_conformal_set: Optional[list] = None
     cognitive_latency_ms: float = 0.0   # measured control-plane overhead (pre-provider)
     budget_exceeded: bool = False
-    stage_latency_ms: dict = None  # type: ignore[assignment]
+    stage_latency_ms: dict = field(default_factory=dict)
+    agent_tier: str = STANDARD          # probation | standard | trusted
 
 
 def _hit_copy(resp: ChatResponse, overhead_ms: float) -> ChatResponse:
@@ -116,7 +132,26 @@ class Gateway:
         self.embedder = embedder or get_embedder(config)
         self.index = index or get_index(config, self.embedder.dim)
         self.policy_engine = policy_engine or PolicyEngine.from_config(config)
-        self.router = get_router(config)
+        # M3 models are optional: missing/uncalibrated artifacts fail closed.
+        self.predictor: Optional[TrajectoryPredictor] = None
+        atp_path = getattr(config, "atp_model_path", "")
+        if atp_path:
+            try:
+                self.predictor = TrajectoryPredictor.load(atp_path, self.embedder)
+            except Exception:
+                logger.warning("ATP artifact %s failed to load; failing closed "
+                               "to ROUTE_LARGE", atp_path, exc_info=True)
+                self.predictor = None
+        self.router = get_router(config, self.predictor)
+        self.experience: Optional[ExperienceStore] = None
+        exp_path = getattr(config, "experience_path", "")
+        if exp_path:
+            try:
+                self.experience = ExperienceStore.load(exp_path, config, self.embedder)
+            except Exception:
+                logger.warning("GER artifact %s failed to load; coaching disabled",
+                               exp_path, exc_info=True)
+                self.experience = None
 
         self.verifier = HeuristicVerifier()
         self.exact_cache = ExactCache(config)
@@ -137,6 +172,9 @@ class Gateway:
             "fail_open_count": 0,
             "cost_saved": 0.0,
             "budget_exceeded_count": 0,
+            "agent_probation_requests": 0,
+            "agent_standard_requests": 0,
+            "agent_trusted_requests": 0,
         }
         self._cognitive_samples: list[float] = []
 
@@ -224,13 +262,33 @@ class Gateway:
         embedding = self.embedder.embed(stext)
         stages["embed_ms"] = (time.perf_counter() - t_stage) * 1000.0
 
+        # 1b) deterministic agent trust tier (promotion / quarantine).
+        if getattr(self.config, "agent_tiering", True):
+            tier_info: AgentTier = agent_tier_for_store(
+                self.store, agent_id,
+                limit=int(getattr(self.config, "agent_recent_limit", 50)),
+                min_promote=int(getattr(self.config, "agent_min_promote", 8)),
+                promote_lcb=float(getattr(self.config, "agent_promote_lcb", 0.65)),
+                min_probation=int(getattr(self.config, "agent_min_probation", 5)),
+                probation_rate=float(getattr(self.config, "agent_probation_rate", 0.5)),
+            )
+        else:
+            tier_info = evaluate_agent_tier([])
+        agent_tier = tier_info.tier
+        punished = agent_tier == PROBATION
+        tier_key = f"agent_{agent_tier}_requests"
+        if tier_key in self._metrics:
+            self._metrics[tier_key] += 1
+
         # 2) resolve cache mode + policy (shadow vs enforce).
         mode = cache_mode or self.config.default_cache_mode
+        if punished and mode == "semantic":
+            mode = "exact"                 # quarantine removes semantic privileges
         pd = self.policy_engine.decide({"request_fingerprint": fp})
         policy_applied = ",".join(pd.applied_ids) if pd.applied_ids else None
         shadow = not self.policy_engine.enforce
         force_small = False
-        if self.policy_engine.enforce:
+        if self.policy_engine.enforce and not punished:
             if pd.cache_eligible:
                 mode = "semantic"          # upgrade to the opt-in semantic cache
             if pd.downroute:
@@ -241,6 +299,11 @@ class Gateway:
         verifier_pass: Optional[bool] = None
         served: Optional[ChatResponse] = None
         route = ROUTE_LARGE
+        ger_lesson_ids: list[str] = []
+        ger_lesson_texts: list[str] = []
+        atp_risk_score: Optional[float] = None
+        atp_small_prob: Optional[float] = None
+        atp_conformal_set: Optional[list] = None
         cognitive_ms = self._elapsed_ms(t0)
 
         # 3) exact cache (always safe) — consulted for exact/semantic modes.
@@ -276,21 +339,98 @@ class Gateway:
                         # verifier failed => vpass is False; below threshold => None.
                         verifier_pass = vpass
 
-        # 5) miss: route, call the provider, populate both caches.
+        # 5) miss: ATP conformal routing + optional GER, then provider call.
+        atp_prediction = None
         if served is None:
             if self._elapsed_ms(t0) > budget_ms:
                 budget_exceeded = True
-            if budget_exceeded:
+            # ATP uses ONLY the causal prefix already stored for this trace.
+            prefix_spans = (
+                self.store.spans_for(trace_id) if hasattr(self.store, "spans_for") else []
+            )
+            router_decide = getattr(self.router, "decide", None)
+            if punished:
+                # Quarantined agent: no down-routing and no ATP/GER benefits.
                 route = ROUTE_LARGE
-            elif force_small:
-                route = ROUTE_SMALL
-            else:
+            elif not budget_exceeded and callable(router_decide):
+                predictor = getattr(self.router, "predictor", None)
+                calibrated = bool(
+                    predictor is not None and getattr(predictor, "calibrated", False)
+                )
+                t_atp = time.perf_counter()
+                route, atp_prediction = router_decide(prefix_spans, stext, tools)
+                elapsed_atp = (time.perf_counter() - t_atp) * 1000.0
+                if calibrated and getattr(atp_prediction, "calibrated", False):
+                    stages["atp_ms"] = elapsed_atp
+                    atp_risk_score = float(atp_prediction.risk_score)
+                    atp_small_prob = float(atp_prediction.p_small)
+                    atp_conformal_set = list(atp_prediction.conformal_set_small)
+                else:
+                    # Fail-closed router: record the conformal abstention only;
+                    # never fabricate calibrated probabilities/timings.
+                    stages["route_ms"] = elapsed_atp
+                    atp_conformal_set = list(atp_prediction.conformal_set_small)
+            elif not budget_exceeded:
                 t_stage = time.perf_counter()
                 route, _conf = self.router.route(req)
                 stages["route_ms"] = (time.perf_counter() - t_stage) * 1000.0
+            if budget_exceeded:
+                route = ROUTE_LARGE
+            elif force_small and not punished:
+                route = ROUTE_SMALL
+
+            # GER: fail-closed, causal, shadow by default. Optional GER only
+            # runs on misses (never mutating cache-hit paths) and is gated by
+            # calibrated ATP failure risk when available.
+            ger_wanted = bool(self.experience is not None and not punished)
+            if (ger_wanted and atp_prediction is not None
+                    and getattr(atp_prediction, "calibrated", False)
+                    and 1 not in atp_prediction.conformal_set_fail):
+                ger_wanted = False
+            if ger_wanted and self._elapsed_ms(t0) <= budget_ms:
+                t_ger = time.perf_counter()
+                lessons = self.experience.query(
+                    prefix_spans, stext,
+                    namespace=getattr(self.config, "namespace", "default"),
+                    toolset_fingerprint=toolset_fingerprint(tools),
+                    schema_version=SCHEMA_VERSION,
+                    t=time.time(), source_task_id=trace_id,
+                )
+                ger_lesson_ids = [l.lesson_id for l in lessons]
+                ger_lesson_texts = self.experience.compile_lessons(lessons)
+                stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
+
+            # Enforced enrichment (explicit opt-in): cache key includes lesson
+            # ids/provenance via the enriched request; pre-enrichment keys stay
+            # untouched. Shadow mode never mutates the prompt.
+            call_messages = messages
+            call_ekey, call_scope = ekey, scope
+            if (getattr(self.config, "ger_enforce", False)
+                    and ger_lesson_texts and not punished):
+                lines: list[str] = []
+                used_tokens = 0
+                for lid, txt in zip(ger_lesson_ids, ger_lesson_texts):
+                    if txt.startswith("[AEGIS_EXPERIENCE]"):
+                        line = txt.replace(
+                            "[AEGIS_EXPERIENCE]",
+                            f"[AEGIS_EXPERIENCE] id={lid}", 1,
+                        )
+                    else:
+                        line = f"[AEGIS_EXPERIENCE] id={lid} {txt}"
+                    n_tok = len(line.split())
+                    if lines and used_tokens + n_tok > MAX_LESSON_TOKENS:
+                        break
+                    lines.append(line)
+                    used_tokens += n_tok
+                block = "\n".join(lines)
+                call_messages = list(messages) + [{"role": "system", "content": block}]
+                enriched_req = dataclasses.replace(req, messages=call_messages)
+                call_ekey = exact_key(enriched_req, namespace=namespace, agent_id=agent_id)
+                call_scope = cache_scope(enriched_req, namespace=namespace, agent_id=agent_id)
+
             call_model = self.config.small_model if route == ROUTE_SMALL else self.config.large_model
             call_req = ChatRequest(
-                model=call_model, messages=messages, tools=tools,
+                model=call_model, messages=call_messages, tools=tools,
                 tool_choice=tool_choice, temperature=temperature, top_p=top_p,
                 max_tokens=max_tokens, stop=stop, response_format=response_format,
                 seed=seed, reasoning_effort=reasoning_effort,
@@ -310,8 +450,8 @@ class Gateway:
             # Populate caches with the ORIGINAL response (real cost preserved for
             # future savings accounting), stored under the request-scoped,
             # agent/namespace/toolset/param-isolated key + scope.
-            self.exact_cache.put(ekey, resp)
-            self.semantic_cache.put(stext, embedding, resp, scope=scope, tools=tools)
+            self.exact_cache.put(call_ekey, resp)
+            self.semantic_cache.put(stext, embedding, resp, scope=call_scope, tools=tools)
             self._metrics["misses"] += 1
             self._metrics["small_routes" if route == ROUTE_SMALL else "large_routes"] += 1
 
@@ -329,14 +469,24 @@ class Gateway:
             cognitive_latency_ms=float(cognitive_ms),
             budget_exceeded=bool(budget_exceeded),
             stage_latency_ms=dict(stages),
+            atp_risk_score=atp_risk_score,
+            atp_small_prob=atp_small_prob,
+            atp_conformal_set=atp_conformal_set,
+            ger_lesson_ids=ger_lesson_ids,
         )
         return ChatResult(
             response=served, span_id=span_id, cache_result=cache_result,
             route_chosen=route, similarity=similarity, verifier_pass=verifier_pass,
             fail_open=False, policy_applied=policy_applied, origin_route=route,
+            ger_lessons=ger_lesson_texts,
+            ger_lesson_ids=ger_lesson_ids,
+            atp_risk_score=atp_risk_score,
+            atp_small_prob=atp_small_prob,
+            atp_conformal_set=atp_conformal_set,
             cognitive_latency_ms=float(cognitive_ms),
             budget_exceeded=bool(budget_exceeded),
             stage_latency_ms=dict(stages),
+            agent_tier=agent_tier,
         )
 
     def _fail_open(self, messages, *, trace_id, session_id, agent_id, parent_id,
@@ -365,6 +515,12 @@ class Gateway:
             emb = self.embedder.embed(semantic_text(req))
         except Exception:
             ekey, fp, emb = None, None, None
+        tier = STANDARD
+        try:
+            if getattr(self.config, "agent_tiering", True):
+                tier = agent_tier_for_store(self.store, agent_id).tier
+        except Exception:
+            tier = STANDARD
         span_id = self._record(
             trace_id=trace_id, parent_id=parent_id, served=served, req=req,
             ekey=ekey, fp=fp, embedding=emb, messages=messages,
@@ -376,13 +532,18 @@ class Gateway:
             response=served, span_id=span_id, cache_result=CACHE_MISS,
             route_chosen=ROUTE_LARGE, similarity=0.0, verifier_pass=None,
             fail_open=True, policy_applied=None, origin_route=ROUTE_LARGE,
+            agent_tier=tier,
         )
 
     def _record(self, *, trace_id, parent_id, served, req, ekey, fp, embedding,
                 messages, cache_result, similarity, verifier_pass, route,
                 policy_applied, shadow, fail_open,
                 cognitive_latency_ms: float = 0.0, budget_exceeded: bool = False,
-                stage_latency_ms: Optional[dict] = None) -> str:
+                stage_latency_ms: Optional[dict] = None,
+                atp_risk_score: Optional[float] = None,
+                atp_small_prob: Optional[float] = None,
+                atp_conformal_set: Optional[list] = None,
+                ger_lesson_ids: Optional[list] = None) -> str:
         self._cognitive_samples.append(float(cognitive_latency_ms or 0.0))
         if budget_exceeded:
             self._metrics["budget_exceeded_count"] += 1
@@ -411,6 +572,7 @@ class Gateway:
                 "seed": req.seed,
                 "tool_choice": req.tool_choice,
                 "reasoning_effort": req.reasoning_effort,
+                "toolset_fingerprint": toolset_fingerprint(req.tools),
             },
             input=messages,
             output=served.text,
@@ -419,6 +581,21 @@ class Gateway:
             cost=served.cost,
             latency_ms=served.latency_ms,
         )
+        # schema v2 causal span fields (step_idx counts prior spans in this trace)
+        step_idx = self.store.count_spans(trace_id) if hasattr(self.store, "count_spans") else 0
+        tool_calls = list(getattr(served, "tool_calls", []) or [])
+        first_tool_call_id = None
+        if tool_calls and isinstance(tool_calls[0], dict):
+            first_tool_call_id = tool_calls[0].get("id")
+        state_hash = hashlib.sha256(
+            f"{trace_id}|{step_idx}|{cache_result}|{route}".encode("utf-8")
+        ).hexdigest()[:16]
+        origin_route = getattr(served, "origin_route", None) or route
+        span.step_idx = step_idx
+        span.tool_calls = tool_calls
+        span.tool_call_id = first_tool_call_id
+        span.state_hash = state_hash
+        span.origin_route = origin_route
         self.store.add_span(span)
         self.store.add_decision(Decision(
             span_id=span_id,
@@ -433,6 +610,11 @@ class Gateway:
             cognitive_latency_ms=float(cognitive_latency_ms or 0.0),
             budget_exceeded=bool(budget_exceeded),
             stage_latency_ms=dict(stage_latency_ms or {"total_ms": float(cognitive_latency_ms or 0.0)}),
+            origin_route=origin_route,
+            atp_risk_score=atp_risk_score,
+            atp_small_prob=atp_small_prob,
+            atp_conformal_set=atp_conformal_set,
+            ger_lesson_ids=list(ger_lesson_ids or []),
         ))
         return span_id
 
@@ -703,6 +885,11 @@ def build_app(gateway: "Gateway"):
                 "cognitive_latency_ms": result.cognitive_latency_ms,
                 "budget_exceeded": result.budget_exceeded,
                 "stage_latency_ms": result.stage_latency_ms or {},
+                "atp_risk_score": result.atp_risk_score,
+                "atp_small_prob": result.atp_small_prob,
+                "atp_conformal_set": result.atp_conformal_set,
+                "ger_lesson_ids": result.ger_lesson_ids or [],
+                "agent_tier": result.agent_tier,
             },
         }
 

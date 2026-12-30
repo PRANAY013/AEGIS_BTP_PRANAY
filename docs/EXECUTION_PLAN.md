@@ -50,16 +50,32 @@ measurable gate; a step is only checked off when its gate passes on the repo.
   mixed-family dual serving must leave it empty — GPT-OSS rejects `"none"`
   with HTTP 400 (verified live). Per-route effort is a possible refinement.
 
-## Step 4 · M3 — ATP + GER closed loop
-- [ ] Schema v2 migration (SQLite WAL): Span/Edge/Decision fields from spec §7;
+## Step 4 · M3 — ATP + GER closed loop  ✅ DONE (2026-12-30)
+- [x] Schema v2 migration (SQLite WAL): Span/Edge/Decision fields from spec §7;
       `ACTION_ENRICH` shadow-only.
-- [ ] `aegis/predictor.py`: WL/dynamic/embedding prefix featurizer + multi-head
+- [x] `aegis/predictor.py`: WL/dynamic/embedding prefix featurizer + multi-head
       logistic ATP (≤ 1–2 ms).
-- [ ] `aegis/experience.py`: partitioned `ExperienceStore`, contrastive branch
+- [x] `aegis/experience.py`: partitioned `ExperienceStore`, contrastive branch
       divergence, deterministic ≤96-token `LessonCompiler`; cache keys computed
       on pre-enrichment messages.
-- Gate: zero temporal / task-ID / enrichment leakage in automated audit tests;
-  end-to-end p95 ≤ 15 ms.
+- [x] Deterministic agent promotion/quarantine (`aegis/reputation.py`):
+      Wilson-LCB trust tiers from completed traces. Poor agents (clean-success
+      rate < 0.5 over ≥5 traces, or any security flag) are quarantined to
+      probation — large-model only, semantic cache downgraded to exact, no
+      down-routing, no GER coaching, GER admission blocked. Consistently clean
+      agents (≥8 traces, Wilson LCB ≥ 0.65) are promoted to trusted and keep
+      full privileges. Tier is causal (prior completed traces only), exposed in
+      `ChatResult.agent_tier`, metrics, and the HTTP `aegis` payload.
+- Gate: ✅ zero temporal / task-ID / enrichment leakage in automated audit
+  tests (`leakage_audit` ok on all three invariants); end-to-end p95 ≤ 15 ms
+  (gateway cognitive p95 `0.432 ms`, ATP predict p95 ≈ `0.08 ms` on the
+  300-trace Tier-B mock run, 0 budget overruns). **Caveats, measured not
+  hidden:** mock ATP calibration is weak — ECE_test `0.069` (the `atp-fit`
+  CLI's strict 0.05 threshold is *not* met and it exits non-zero; conformal
+  coverage `0.883` vs 0.90 nominal at α=0.1); GER built 7 lessons from 25
+  admitted traces (the other 275 hit the 25/agent anti-Sybil cap because the
+  mock workload is a single agent). All of this is the offline mock
+  mechanism check, not real-model ATP/GER evidence (Step 5/6).
 
 ## Step 5 · M4 — Real benchmark split + baselines
 - [ ] Expand BFCL v3 adapter to multi-turn categories; group-disjoint

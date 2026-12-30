@@ -46,8 +46,21 @@ allow_insecure_local_admin = false   # local-dev opt-in only; admin writes fail 
 cognitive_budget_ms = 15.0           # control-plane budget; overruns escalate to large (DESIGN.md §6.1)
 
 [router]
-router = "heuristic"     # "heuristic" (default) | "judge_gated"
+router = "heuristic"     # "heuristic" (default) | "judge_gated" | "atp_conformal"
 router_escalate_on_uncertainty = true
+# M3 ATP + GER (optional; absent artifacts fail closed to the large model /
+# no coaching). Train with `aegis atp-fit` / `aegis ger-build` first.
+atp_model_path = ""        # TrajectoryPredictor JSON from `atp-fit --out`
+experience_path = ""       # ExperienceStore JSON from `ger-build --out`
+ger_enforce = false        # false = GER shadow-only (lessons recorded, prompt untouched)
+
+[agents]
+agent_tiering = true       # deterministic promotion/quarantine (aegis/reputation.py)
+agent_recent_limit = 50    # completed traces in the rolling trust window
+agent_min_promote = 8      # clean traces required before promotion to trusted
+agent_promote_lcb = 0.65   # Wilson 95% LCB threshold for trusted
+agent_min_probation = 5    # traces before low-rate demotion can fire
+agent_probation_rate = 0.5 # clean-success rate below which an agent is quarantined
 
 [policy]
 policy_path = "artifacts/policies.json"

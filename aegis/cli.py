@@ -578,6 +578,51 @@ def cmd_gateway(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ M3 ATP / GER
+def cmd_atp_fit(args) -> int:
+    """Fit and audit the M3 ATP on group-disjoint splits of a recorded store."""
+    from .m3_fit import fit_and_evaluate_atp
+
+    cfg = AegisConfig.load(args.config)
+    store = TraceStore(args.db)
+    try:
+        res = fit_and_evaluate_atp(store, config=cfg, seed=args.seed,
+                                   alpha=args.alpha, min_groups=args.min_groups)
+        # Summarize the model instead of dumping every weight to stdout;
+        # full weights are written only to the --out artifact.
+        out = {k: v for k, v in res.items() if k not in ("predictor", "model")}
+        out["model_summary"] = {k: res["model"].get(k) for k in
+                                ("trained", "calibrated", "embedder_dim",
+                                 "featurizer_dim", "temperature", "q_hat", "alpha")}
+        if args.out:
+            res["predictor"].save(args.out)
+            out["saved_to"] = args.out
+        print(json.dumps(out, indent=2, default=str))
+        return 0 if res["leakage_audit"]["ok"] and res["ece_test"] < 0.05 else 1
+    finally:
+        store.close()
+
+
+def cmd_ger_build(args) -> int:
+    """Build a partitioned ExperienceStore index from completed traces."""
+    from .m3_fit import build_experience_from_store
+
+    cfg = AegisConfig.load(args.config)
+    store = TraceStore(args.db)
+    try:
+        res = build_experience_from_store(store, config=cfg, namespace=args.namespace)
+        out = {"admitted_traces": res["admitted_traces"],
+               "lessons": res["lessons"], "rejected": res["rejected"],
+               "snapshot_sha256": res["experience"].snapshot_sha256}
+        if args.out:
+            res["experience"].save(args.out)
+            out["saved_to"] = args.out
+        print(json.dumps(out, indent=2))
+        return 0
+    finally:
+        store.close()
+
+
 # ------------------------------------------------------------------ test
 def cmd_test(args) -> int:
     import subprocess
@@ -627,6 +672,22 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--host", default="127.0.0.1")
     g.add_argument("--port", type=int, default=8080)
     g.set_defaults(func=cmd_gateway)
+
+    af = sub.add_parser("atp-fit", help="fit/audit the M3 ATP on group-disjoint splits")
+    af.add_argument("--db", default="aegis.sqlite")
+    af.add_argument("--config", default="aegis.toml")
+    af.add_argument("--out", default="", help="save trained TrajectoryPredictor JSON here")
+    af.add_argument("--seed", type=int, default=42)
+    af.add_argument("--alpha", type=float, default=0.1)
+    af.add_argument("--min-groups", dest="min_groups", type=int, default=8)
+    af.set_defaults(func=cmd_atp_fit)
+
+    gb = sub.add_parser("ger-build", help="build a partitioned GER experience index")
+    gb.add_argument("--db", default="aegis.sqlite")
+    gb.add_argument("--config", default="aegis.toml")
+    gb.add_argument("--out", default="", help="save ExperienceStore JSON here")
+    gb.add_argument("--namespace", default="default")
+    gb.set_defaults(func=cmd_ger_build)
 
     t = sub.add_parser("test", help="run the test suite")
     t.set_defaults(func=cmd_test)

@@ -11,6 +11,7 @@ the safe (large) model rather than risk a quality regression.
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 from .normalize import semantic_text
 from .providers import ChatRequest
@@ -75,13 +76,44 @@ class JudgeGatedRouter:
         return route, confidence
 
 
-def get_router(config):
-    """Factory. Default is the plain heuristic router (DESIGN.md §7 M2).
+class ConformalATPRouter:
+    """M3 conformal router: down-route ONLY on a singleton {small} conformal set.
+
+    Uncalibrated, ambiguous, or empty prediction sets abstain to ROUTE_LARGE
+    (DESIGN.md §5.3 CRC / §6.2 fail-closed).
+    """
+
+    def __init__(self, predictor=None):
+        self.predictor = predictor
+
+    def decide(self, prefix_spans: list, request_text: str,
+               tools: Optional[list[dict]] = None):
+        from .predictor import TrajectoryPrediction
+
+        if self.predictor is None or not self.predictor.calibrated:
+            return ROUTE_LARGE, TrajectoryPrediction(
+                p_fail=0.0, p_red=0.0, p_small=0.0, p_coach=0.0,
+                risk_score=0.0, conformal_set_small=("large",),
+                conformal_set_fail=(0, 1), calibrated=False,
+            )
+        pred = self.predictor.predict(prefix_spans, request_text, tools)
+        route = ROUTE_SMALL if pred.conformal_set_small == ("small",) else ROUTE_LARGE
+        return route, pred
+
+    def route(self, request: ChatRequest) -> tuple[str, float]:
+        # ChatRequest-only interface has no prefix graph; fail closed to large.
+        return ROUTE_LARGE, 0.0
+
+
+def get_router(config, predictor=None):
+    """Factory. Default is the plain heuristic router (DESIGN.md §7 M2/M3).
 
     Unknown/unimplemented routers fail loudly instead of silently substituting
     the heuristic router.
     """
     kind = getattr(config, "router", "heuristic")
+    if kind == "atp_conformal":
+        return ConformalATPRouter(predictor)
     base = HeuristicRouter()
     if kind == "heuristic":
         return base
@@ -90,5 +122,6 @@ def get_router(config):
             base, escalate_on_uncertainty=getattr(config, "router_escalate_on_uncertainty", True)
         )
     raise ValueError(
-        f"unknown router {kind!r}: supported values are 'heuristic' and 'judge_gated'"
+        "unknown router {!r}: supported values are 'heuristic', 'judge_gated', "
+        "'atp_conformal'".format(kind)
     )

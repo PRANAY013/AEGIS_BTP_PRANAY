@@ -41,6 +41,20 @@ _PARAM_KEYS = (
     "reasoning_effort",
 )
 
+# Defaults for params absent from a dict request, mirroring ChatRequest
+# defaults so dict and ChatRequest forms fingerprint identically. A key
+# present with value None is kept as None (only *missing* keys default).
+_PARAM_DEFAULTS = {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "max_tokens": 512,
+    "stop": None,
+    "response_format": None,
+    "seed": None,
+    "tool_choice": None,
+    "reasoning_effort": None,
+}
+
 
 def _getter(request: Any):
     if isinstance(request, dict):
@@ -64,7 +78,7 @@ def _request_view(request: Any, include_model: bool, include_seed: bool) -> dict
     for k in _PARAM_KEYS:
         if k == "seed" and not include_seed:
             continue
-        view[k] = get(k, None)
+        view[k] = get(k, _PARAM_DEFAULTS[k])
     if include_model:
         view["model"] = get("model", None)
     return view
@@ -93,7 +107,7 @@ def cache_scope(request: Any, *, namespace: str = "", agent_id: str = "") -> str
         "model": get("model", None),
     }
     for k in _PARAM_KEYS:
-        scope[k] = get(k, None)
+        scope[k] = get(k, _PARAM_DEFAULTS[k])
     return _hash(_stable_json(scope))
 
 

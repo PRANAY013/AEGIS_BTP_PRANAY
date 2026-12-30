@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import platform
 import sys
 from typing import Any, Optional
@@ -91,19 +90,8 @@ def _rate_with_ci(indicators: list[int], seed: int = 0, clusters: list | None = 
 
 
 def _wilson_ci(successes: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
-    """Wilson score interval for a binomial proportion (95% by default).
-
-    Preferred over the normal approximation for small n and extreme rates: it
-    stays inside [0, 1] and does not collapse to a zero-width CI at p in {0, 1}.
-    """
-    if n <= 0:
-        return 0.0, 0.0
-    p = successes / n
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p + z2 / (2.0 * n)) / denom
-    half = (z / denom) * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n))
-    return max(0.0, center - half), min(1.0, center + half)
+    """Wilson score interval (backwards-compatible wrapper over ``stats``)."""
+    return stats.wilson_interval(successes, n, z=z)
 
 
 def _mechanism(treatment_store) -> Optional[dict]:

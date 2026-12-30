@@ -15,6 +15,7 @@ from typing import Optional
 from .schema import (
     ACTION_CACHE_ELIGIBLE,
     ACTION_DOWNROUTE,
+    ACTION_ENRICH,
     ACTION_PRUNE_RECOMMEND,
     ACTION_RISK_FLAG,
 )
@@ -63,6 +64,7 @@ class PolicyDecision:
     downroute: bool = False
     risk: bool = False
     prune_subpaths: list = field(default_factory=list)
+    enrich: bool = False      # recorded only; GER is shadow-only in M3
     applied_ids: list = field(default_factory=list)
 
     def any_applied(self) -> bool:
@@ -105,4 +107,7 @@ class PolicyEngine:
                 d.risk = True
             elif p.action == ACTION_PRUNE_RECOMMEND:
                 d.prune_subpaths.append(p.condition.get("tool_subpath"))
+            elif p.action == ACTION_ENRICH:
+                # Shadow-only: never mutates the prompt in the gateway.
+                d.enrich = True
         return d
