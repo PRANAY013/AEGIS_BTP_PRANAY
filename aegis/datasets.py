@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 
+from .providers import content_to_text
 from .workload import Scenario
 
 logger = logging.getLogger("aegis.datasets")
@@ -46,23 +47,9 @@ _SHAREGPT_ROLE_MAP = {
 
 
 def _content_to_str(value) -> str:
-    """Best-effort extraction of a plain-text prompt from a message content field.
-
-    Accepts a plain string, or the newer OpenAI "content parts" list shape
-    (``[{"type": "text", "text": "..."}, ...]``). Returns "" for anything with
-    no usable text so the caller can skip it.
-    """
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, list):  # content-parts array
-        parts: list[str] = []
-        for p in value:
-            if isinstance(p, dict) and isinstance(p.get("text"), str):
-                parts.append(p["text"])
-            elif isinstance(p, str):
-                parts.append(p)
-        return "\n".join(parts).strip()
-    return ""
+    """Plain-text view of a message content field (delegates to the canonical
+    ``providers.content_to_text``; stripped so callers can skip empties)."""
+    return content_to_text(value).strip()
 
 
 def _normalized_message(role: str, content, extra: dict | None = None) -> dict:
@@ -133,11 +120,6 @@ def _turns_from_record(obj: dict) -> list[dict]:
             # Record-level expected answer belongs to the final user turn.
             turns[-1]["expected"] = str(expected)
     return turns
-
-
-def _user_prompts_from_record(obj: dict) -> list[str]:
-    """Backward-compatible helper: just the ordered user texts."""
-    return [t["prompt"] for t in _turns_from_record(obj)]
 
 
 def _real_scenario(index: int, turns: list[dict] | list[str]) -> Scenario:

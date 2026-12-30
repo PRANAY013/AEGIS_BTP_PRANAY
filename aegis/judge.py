@@ -17,7 +17,6 @@ import math
 import numpy as np
 
 from . import stats
-from .providers import canonical_answer  # noqa: F401  (kept for API discoverability)
 
 
 def _sigmoid(z: np.ndarray) -> np.ndarray:

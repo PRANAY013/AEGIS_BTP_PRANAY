@@ -28,7 +28,6 @@ from .stats import wilson_interval
 PROBATION = "probation"
 STANDARD = "standard"
 TRUSTED = "trusted"
-TIERS = (PROBATION, STANDARD, TRUSTED)
 
 SECURITY_FLAGS = frozenset({"hallucinated_tool", "injection", "secret_exposure"})
 

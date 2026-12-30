@@ -64,13 +64,6 @@ ACTION_PRUNE_RECOMMEND = "prune-recommend"
 ACTION_RISK_FLAG = "risk-flag"
 # GER coaching is SHADOW-ONLY in M3 (never mutates prompts by default).
 ACTION_ENRICH = "enrich"
-ALL_ACTIONS = [
-    ACTION_CACHE_ELIGIBLE,
-    ACTION_DOWNROUTE,
-    ACTION_PRUNE_RECOMMEND,
-    ACTION_RISK_FLAG,
-    ACTION_ENRICH,
-]
 
 
 def new_id(prefix: str = "") -> str:

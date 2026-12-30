@@ -12,7 +12,7 @@ they exist only to *score* the pipeline's discovery, never to feed it.
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from .providers import canonical_answer, prompt_difficulty
 

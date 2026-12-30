@@ -25,6 +25,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from .policy import Policy, save_policies
+from .stats import jaccard_similarity
 from .schema import (
     ACTION_CACHE_ELIGIBLE,
     ACTION_PRUNE_RECOMMEND,
@@ -474,13 +475,9 @@ def _ablation_signal_sets(store, assignments: dict, min_support: int):
     return cache, prune
 
 
-def _jaccard(a: set, b: set) -> float:
-    # Both empty => no signals surfaced by either arm; that is *no* evidence of
-    # agreement, so report 0.0 (a vacuous 1.0 would falsely read as perfect
-    # RQ1 overlap on an empty store).
-    if not a and not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+# Canonical Jaccard lives in stats.py (both-empty deliberately reports 0.0:
+# no evidence of agreement, never a vacuous 1.0). Alias kept for callers/tests.
+_jaccard = jaccard_similarity
 
 
 def compare_methods(store, config, min_support: int = 3) -> dict:

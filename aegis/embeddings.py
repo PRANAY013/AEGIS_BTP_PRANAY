@@ -22,7 +22,8 @@ class Embedder(Protocol):
     def embed_batch(self, texts: list[str]) -> np.ndarray: ...
 
 
-def _l2_normalize(v: np.ndarray) -> np.ndarray:
+def l2_normalize(v: np.ndarray) -> np.ndarray:
+    """Row-wise (last axis) L2 normalization; zero rows stay zero."""
     n = np.linalg.norm(v, axis=-1, keepdims=True)
     n = np.where(n == 0.0, 1.0, n)
     return v / n
@@ -48,13 +49,13 @@ class HashingEmbedder:
         return vec
 
     def embed(self, text: str) -> np.ndarray:
-        return _l2_normalize(self._embed_one(text))
+        return l2_normalize(self._embed_one(text))
 
     def embed_batch(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
         mat = np.vstack([self._embed_one(t) for t in texts])
-        return _l2_normalize(mat)
+        return l2_normalize(mat)
 
 
 class SentenceTransformerEmbedder:
@@ -67,12 +68,12 @@ class SentenceTransformerEmbedder:
         self.dim = int(self._model.get_sentence_embedding_dimension())
 
     def embed(self, text: str) -> np.ndarray:
-        return _l2_normalize(np.asarray(self._model.encode([text])[0], dtype=np.float32))
+        return l2_normalize(np.asarray(self._model.encode([text])[0], dtype=np.float32))
 
     def embed_batch(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
-        return _l2_normalize(np.asarray(self._model.encode(texts), dtype=np.float32))
+        return l2_normalize(np.asarray(self._model.encode(texts), dtype=np.float32))
 
 
 def get_embedder(config) -> Embedder:

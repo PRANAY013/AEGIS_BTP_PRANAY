@@ -12,15 +12,13 @@ Two measurements:
 """
 from __future__ import annotations
 
-import re
 from typing import Any, Optional
 
 import numpy as np
 
+from .cache import HeuristicVerifier
 from .embeddings import get_embedder
 from .providers import ChatRequest, canonical_answer, content_to_text, get_provider
-
-_NEG_WORDS = {"not", "no", "never", "n't", "without", "cannot", "can't"}
 
 
 class TaskOracle:
@@ -49,9 +47,9 @@ class MockOracle(TaskOracle):
     """Exact oracle for the deterministic MockProvider (unit tests / offline bench)."""
 
     def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
-        from .providers import _prompt_text
+        from .providers import prompt_text
 
-        expected = canonical_answer(_prompt_text(ChatRequest(
+        expected = canonical_answer(prompt_text(ChatRequest(
             model="mock-oracle", messages=_messages_for(item)
         )))
         passed = response_text == expected
@@ -139,39 +137,9 @@ def quality_eval(scenarios_or_prompts, config, provider=None, oracle: Optional[T
     }
 
 
-def _tokens(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9']+", (text or "").lower()))
-
-
-class _MinimalPairVerifier:
-    """Fallback second-stage verifier when aegis.cache is unavailable.
-
-    Implements the minimal-pair guard from DESIGN.md §7 M2: block a semantic hit
-    when the two requests differ on numbers or on negation, since those are
-    exactly the near-duplicate-but-different cases that produce false hits.
-    """
-
-    def verify(self, text_a: str, text_b: str) -> bool:
-        nums_a = set(re.findall(r"\d+(?:\.\d+)?", text_a or ""))
-        nums_b = set(re.findall(r"\d+(?:\.\d+)?", text_b or ""))
-        if nums_a != nums_b:
-            return False
-        neg_a = _tokens(text_a) & _NEG_WORDS
-        neg_b = _tokens(text_b) & _NEG_WORDS
-        if neg_a != neg_b:
-            return False
-        return True
-
-
 def _resolve_verifier(verifier):
-    """Use the supplied verifier, else aegis.cache.HeuristicVerifier, else fallback."""
-    if verifier is not None:
-        return verifier
-    try:  # M2 may or may not be present; stay import-safe and offline.
-        from .cache import HeuristicVerifier  # type: ignore
-        return HeuristicVerifier()
-    except Exception:
-        return _MinimalPairVerifier()
+    """Use the supplied verifier, else the canonical HeuristicVerifier."""
+    return verifier if verifier is not None else HeuristicVerifier()
 
 
 def _run_verifier(verifier, a: str, b: str) -> bool:

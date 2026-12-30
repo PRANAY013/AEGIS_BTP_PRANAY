@@ -109,7 +109,8 @@ def content_to_text(value: Any) -> str:
     return ""
 
 
-def _prompt_text(request: ChatRequest) -> str:
+def prompt_text(request: ChatRequest) -> str:
+    """Role-labelled plain text of a request (canonical mock-oracle view)."""
     lines: list[str] = []
     for m in request.messages or []:
         role = m.get("role", "") if isinstance(m, dict) else ""
@@ -158,7 +159,7 @@ class MockProvider:
     HARD_THRESHOLD = 7
 
     def complete(self, request: ChatRequest) -> ChatResponse:
-        prompt = _prompt_text(request)
+        prompt = prompt_text(request)
         answer = canonical_answer(prompt)
         difficulty = prompt_difficulty(prompt)
         model = request.model
@@ -308,7 +309,7 @@ class OpenAICompatibleProvider:
         tool_calls = message.get("tool_calls") or []
         usage = data.get("usage", {})
         token_text = text or json.dumps(tool_calls, sort_keys=True, separators=(",", ":"))
-        tin = int(usage.get("prompt_tokens", _est_tokens(_prompt_text(request))))
+        tin = int(usage.get("prompt_tokens", _est_tokens(prompt_text(request))))
         tout = int(usage.get("completion_tokens", _est_tokens(token_text)))
         return ChatResponse(
             text=text,

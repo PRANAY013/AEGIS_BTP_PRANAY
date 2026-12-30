@@ -8,7 +8,9 @@ functions are deterministic given `seed` so a benchmark run reproduces exactly.
 """
 from __future__ import annotations
 
+import hashlib
 import math
+import random
 
 import numpy as np
 
@@ -197,3 +199,121 @@ def holm_bonferroni(pvals: list[float], alpha: float = 0.05) -> list[bool]:
         else:
             break
     return [bool(x) for x in rejected]
+
+
+# --- group-disjoint splits (single home for bench + judge + ATP) ---
+
+def grouped_split_two(groups: list, seed: int = 42) -> tuple[list[int], list[int]]:
+    """Deterministic dev/test split by GROUP, never splitting a group across sides."""
+    order = list(dict.fromkeys(groups))
+    rng = random.Random(seed)
+    rng.shuffle(order)
+    n = len(order)
+    if n <= 1:
+        return list(range(len(groups))), []
+    cut = max(1, min(n - 1, int(round(0.6 * n))))
+    dev_groups = set(order[:cut])
+    dev = [i for i, g in enumerate(groups) if g in dev_groups]
+    test = [i for i, g in enumerate(groups) if g not in dev_groups]
+    return dev, test
+
+
+def grouped_split_three(groups: list, labels: list | None = None, seed: int = 42,
+                         train_frac: float = 0.4, cal_frac: float = 0.2
+                         ) -> tuple[list[int], list[int], list[int]]:
+    """Deterministic GROUP-disjoint train/cal/test split.
+
+    Fractions default to 40/20/40 (the spec's BFCL split). When ``labels`` are
+    supplied, groups containing both classes are spread across all three splits
+    first so train/cal/test each see both classes where possible.
+    """
+    order = list(dict.fromkeys(groups))
+    rng = random.Random(seed)
+    rng.shuffle(order)
+    n = len(order)
+    if n == 0:
+        return [], [], []
+    if n == 1:
+        return [i for i, g in enumerate(groups) if g == order[0]], [], []
+    if n == 2:
+        return ([i for i, g in enumerate(groups) if g == order[0]],
+                [i for i, g in enumerate(groups) if g == order[1]], [])
+    n_test = max(1, int(round(n * max(0.0, 1.0 - train_frac - cal_frac))))
+    n_cal = max(1, int(round(n * cal_frac)))
+    n_train = n - n_cal - n_test
+    if n_train < 1:
+        n_train = 1
+        n_test = max(1, n - n_train - n_cal)
+    caps = [n_train, n_cal, n_test]
+    assigned: list[list[str]] = [[], [], []]
+
+    mixed: list = []
+    pure: list = []
+    if labels is not None:
+        gl = {g: set() for g in order}
+        for g, y in zip(groups, labels):
+            gl[g].add(int(y))
+        mixed = [g for g in order if len(gl[g]) > 1]
+        pure = [g for g in order if len(gl[g]) <= 1]
+    else:
+        pure = list(order)
+
+    # Spread mixed-class groups round-robin over splits with remaining capacity.
+    rr = 0
+    for g in mixed:
+        for _ in range(3):
+            idx = rr % 3
+            rr += 1
+            if len(assigned[idx]) < caps[idx]:
+                assigned[idx].append(g)
+                break
+    # Fill remaining capacity with the pure groups in shuffled order.
+    pi = 0
+    for idx in range(3):
+        while len(assigned[idx]) < caps[idx] and pi < len(pure):
+            assigned[idx].append(pure[pi])
+            pi += 1
+    if pi < len(pure):  # safety: distribute any leftovers
+        for idx in range(3):
+            while pi < len(pure) and len(assigned[idx]) < caps[idx]:
+                assigned[idx].append(pure[pi])
+                pi += 1
+
+    by_group: dict = {g: [] for g in order}
+    for i, g in enumerate(groups):
+        by_group[g].append(i)
+    out = []
+    for idx in range(3):
+        idxs: list[int] = []
+        for g in assigned[idx]:
+            idxs.extend(by_group[g])
+        out.append(sorted(idxs))
+    return out[0], out[1], out[2]
+
+
+def grouped_split_map(groups: list[str], seed: int = 42) -> dict[str, str]:
+    """Deterministic 40/20/40 group-disjoint split by stable group hash.
+
+    Returns a group -> "train"|"cal"|"test" mapping (used by the ATP fit,
+    where row-level group ids are already deduplicated upstream)."""
+    order = sorted(groups, key=lambda g: hashlib.sha256(
+        f"{seed}|{g}".encode()).hexdigest())
+    n = len(order)
+    n_cal = max(1, int(0.2 * n))
+    n_test = max(1, int(0.4 * n))
+    out: dict[str, str] = {}
+    for i, g in enumerate(order):
+        if i < n_cal:
+            out[g] = "cal"
+        elif i < n_cal + n_test:
+            out[g] = "test"
+        else:
+            out[g] = "train"
+    return out
+
+
+def jaccard_similarity(a: set, b: set) -> float:
+    """|a∩b|/|a∪b|; both empty report 0.0 (no evidence of agreement)."""
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)

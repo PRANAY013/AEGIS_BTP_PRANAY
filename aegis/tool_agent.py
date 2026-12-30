@@ -6,14 +6,12 @@ no background planner, just a safe max-step tool loop.
 """
 from __future__ import annotations
 
-import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from .gateway import Gateway
 from .schema import (
-    KIND_LLM,
     KIND_TOOL,
     OUTCOME_FAIL,
     OUTCOME_OK,

@@ -180,3 +180,18 @@ overhead budget cannot be attributed honestly.
   (275 rejected by the per-agent cap on this single-agent mock workload).
   Seeded-store spot check: good agent → trusted, failing agent → probation,
   security-flag agent → probation immediately. Next: M4 (Steps 5–6).
+- **2026-12-30 — Repo-wide bloat audit + cleanup.** Every `aegis/*.py` symbol
+  was reference-counted across package/tests/scripts. Deleted verified-dead
+  code (`HeuristicVerifier._entity_tokens/_content_tokens` + stoplists,
+  `datasets._user_prompts_from_record`, `PolicyDecision.any_applied`,
+  `reputation.TIERS`, `schema.ALL_ACTIONS`, unused imports in
+  judge/tool_agent/workload). Consolidated duplicates into single homes:
+  grouped splits (was ×3) and Jaccard (was ×2) → `stats.py`; L2-normalize
+  (was ×2) → `embeddings.l2_normalize`; `providers._prompt_text` made public
+  `prompt_text`; `datasets._content_to_str` delegates to
+  `providers.content_to_text`; removed `eval_plane_b`'s unreachable
+  `_MinimalPairVerifier` fallback (canonical `HeuristicVerifier` used).
+  No module was wholly dead. Evidence: suite **246 passed / 1 skipped**
+  before and after; bench headline bit-identical (93.4146% / 0.9333 /
+  false-hit 0.0). Net −86 lines; module map updated in
+  `docs/ARCHITECTURE.md`.

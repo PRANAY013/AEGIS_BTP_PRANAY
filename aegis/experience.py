@@ -44,7 +44,7 @@ import numpy as np
 from .embeddings import HashingEmbedder, get_embedder
 from .normalize import toolset_fingerprint
 from .schema import OUTCOME_FAIL, OUTCOME_OK, SCHEMA_VERSION
-from .stats import wilson_interval
+from .stats import jaccard_similarity, wilson_interval
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _LABEL_RE = re.compile(r"^(?:tool|llm|plan):[A-Za-z0-9_.:-]{1,64}$")
@@ -72,12 +72,7 @@ def _suffix_kgrams(labels: list[str], k: int = 3) -> set[tuple[str, ...]]:
     return {tuple(labels[i - k:i]) for i in range(k, len(labels) + 1)}
 
 
-def _jaccard(a: set, b: set) -> float:
-    if not a and not b:
-        return 0.0
-    if not a or not b:
-        return 0.0
-    return len(a & b) / len(a | b)
+
 
 
 @dataclass
@@ -407,7 +402,7 @@ class ExperienceStore:
                     if k_eff > 0:
                         grams = _suffix_kgrams(prefix_labels, k_eff)
                         lgrams = _suffix_kgrams(list(lesson.motif), k_eff)
-                        j = _jaccard(grams, lgrams)
+                        j = jaccard_similarity(grams, lgrams)
                     else:
                         j = 0.0
                     score = self.lam * max(0.0, c) + (1.0 - self.lam) * j

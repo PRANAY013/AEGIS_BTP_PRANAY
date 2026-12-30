@@ -26,39 +26,12 @@ from .normalize import toolset_fingerprint
 from .providers import ChatResponse
 from .schema import new_id
 
-# --- minimal-pair guard vocabulary -----------------------------------------
-# Capitalized tokens that are almost always sentence-initial / function words
-# rather than entities. Excluding them stops the guard from rejecting harmless
-# near-duplicates like "What is X?" vs "what is X" while still catching real
-# entity swaps (France -> Germany).
-_ENTITY_STOPLIST = frozenset(
-    {
-        "The", "A", "An", "This", "That", "These", "Those", "It", "Its",
-        "What", "Where", "When", "Who", "Whom", "Whose", "Why", "How", "Which",
-        "Is", "Are", "Was", "Were", "Do", "Does", "Did", "Can", "Could",
-        "Would", "Should", "Will", "Shall", "May", "Might", "Must", "Has",
-        "Have", "Had", "If", "In", "On", "At", "To", "For", "And", "Or", "But",
-        "I", "We", "You", "He", "She", "They", "My", "Your", "Our", "Their",
-        "Please", "Give", "Tell", "List", "Explain", "Describe", "Write",
-    }
-)
-
+# --- minimal-pair guard patterns -------------------------------------------
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _NEGATION_RE = re.compile(r"\bno\b|\bnot\b|\bnever\b|\bnone\b|n't")
-_WORD_RE = re.compile(r"\b[A-Za-z][A-Za-z'\-]*\b")
 # Ordered word/number tokens used for the sequence guard (case/punct/space invariant).
 _TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z'\-]*\b|\d+(?:\.\d+)?")
 _UNSET = object()
-
-# Function words ignored when comparing content tokens (so pure formatting
-# differences don't block a safe hit, but content-word changes do). Auxiliary
-# verbs (is/was/...) are intentionally NOT here: an is->was change is a tense
-# change that alters the answer, so it must be treated as a content difference.
-_CONTENT_STOP = frozenset(
-    "a an the of to in on at for and or "
-    "how what why when where who which that this these those it its as by with from "
-    "i you he she they we me my your our their".split()
-)
 
 
 class HeuristicVerifier:
@@ -87,16 +60,6 @@ class HeuristicVerifier:
 
     def _negations(self, text: str) -> int:
         return len(_NEGATION_RE.findall(text.lower()))
-
-    def _entity_tokens(self, text: str) -> frozenset:
-        toks = _WORD_RE.findall(text)
-        return frozenset(t for t in toks if t[:1].isupper() and t not in _ENTITY_STOPLIST)
-
-    def _content_tokens(self, text: str) -> frozenset:
-        """Lowercased content words (minus function words)."""
-        return frozenset(
-            t.lower() for t in _WORD_RE.findall(text) if t.lower() not in _CONTENT_STOP
-        )
 
     def _token_sequence(self, text: str) -> tuple[str, ...]:
         """Ordered, case/punctuation/whitespace-normalized word+number sequence."""

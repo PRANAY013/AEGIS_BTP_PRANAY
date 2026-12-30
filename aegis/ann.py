@@ -11,6 +11,8 @@ from typing import Protocol
 
 import numpy as np
 
+from .embeddings import l2_normalize
+
 
 class ANNIndex(Protocol):
     def add(self, item_id: str, vector: np.ndarray) -> None: ...
@@ -29,9 +31,7 @@ class BruteForceIndex:
         self._mat: np.ndarray | None = None
 
     def _normalize(self, v: np.ndarray) -> np.ndarray:
-        v = np.asarray(v, dtype=np.float32).reshape(-1)
-        n = float(np.linalg.norm(v))
-        return v / n if n else v
+        return l2_normalize(np.asarray(v, dtype=np.float32).reshape(-1))
 
     def add(self, item_id: str, vector: np.ndarray) -> None:
         v = self._normalize(vector)[None, :]

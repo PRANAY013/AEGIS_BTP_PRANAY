@@ -34,8 +34,13 @@ from .mock_agent import MockAgent, run_workload
 from .policy import PolicyEngine, load_policies
 from .providers import ChatRequest, get_provider
 from .schema import ROUTE_LARGE
+from .stats import grouped_split_three, grouped_split_two
 from .store import TraceStore
 from .workload import adversarial_pairs, generate_tier_b, generate_workload
+
+# Backwards-compatible private aliases (grouped-split logic lives in stats.py).
+_grouped_split = grouped_split_two
+_grouped_split_three = grouped_split_three
 
 
 def _render_report(bundle, out_path):
@@ -71,96 +76,6 @@ def _prompt_groups_from_scenarios(scenarios) -> list[str]:
     return groups
 
 
-def _grouped_split(groups: list, seed: int = 42) -> tuple[list[int], list[int]]:
-    """Deterministic dev/test split by GROUP, never splitting a group across sides."""
-    import random
-
-    order = list(dict.fromkeys(groups))
-    rng = random.Random(seed)
-    rng.shuffle(order)
-    n = len(order)
-    if n <= 1:
-        return list(range(len(groups))), []
-    cut = max(1, min(n - 1, int(round(0.6 * n))))
-    dev_groups = set(order[:cut])
-    dev = [i for i, g in enumerate(groups) if g in dev_groups]
-    test = [i for i, g in enumerate(groups) if g not in dev_groups]
-    return dev, test
-
-
-def _grouped_split_three(groups: list, labels: list | None = None, seed: int = 42,
-                         train_frac: float = 0.4, cal_frac: float = 0.2
-                         ) -> tuple[list[int], list[int], list[int]]:
-    """Deterministic GROUP-disjoint train/cal/test split.
-
-    Fractions default to 40/20/40 (the spec's BFCL split). When ``labels`` are
-    supplied, groups containing both classes are spread across all three splits
-    first so train/cal/test each see both classes where possible.
-    """
-    import random
-
-    order = list(dict.fromkeys(groups))
-    rng = random.Random(seed)
-    rng.shuffle(order)
-    n = len(order)
-    if n == 0:
-        return [], [], []
-    if n == 1:
-        return [i for i, g in enumerate(groups) if g == order[0]], [], []
-    if n == 2:
-        return ([i for i, g in enumerate(groups) if g == order[0]],
-                [i for i, g in enumerate(groups) if g == order[1]], [])
-    n_test = max(1, int(round(n * max(0.0, 1.0 - train_frac - cal_frac))))
-    n_cal = max(1, int(round(n * cal_frac)))
-    n_train = n - n_cal - n_test
-    if n_train < 1:
-        n_train = 1
-        n_test = max(1, n - n_train - n_cal)
-    caps = [n_train, n_cal, n_test]
-    assigned: list[list[str]] = [[], [], []]
-
-    mixed: list = []
-    pure: list = []
-    if labels is not None:
-        gl = {g: set() for g in order}
-        for g, y in zip(groups, labels):
-            gl[g].add(int(y))
-        mixed = [g for g in order if len(gl[g]) > 1]
-        pure = [g for g in order if len(gl[g]) <= 1]
-    else:
-        pure = list(order)
-
-    # Spread mixed-class groups round-robin over splits with remaining capacity.
-    rr = 0
-    for g in mixed:
-        for _ in range(3):
-            idx = rr % 3
-            rr += 1
-            if len(assigned[idx]) < caps[idx]:
-                assigned[idx].append(g)
-                break
-    # Fill remaining capacity with the pure groups in shuffled order.
-    pi = 0
-    for idx in range(3):
-        while len(assigned[idx]) < caps[idx] and pi < len(pure):
-            assigned[idx].append(pure[pi])
-            pi += 1
-    if pi < len(pure):  # safety: distribute any leftovers
-        for idx in range(3):
-            while pi < len(pure) and len(assigned[idx]) < caps[idx]:
-                assigned[idx].append(pure[pi])
-                pi += 1
-
-    by_group: dict = {g: [] for g in order}
-    for i, g in enumerate(groups):
-        by_group[g].append(i)
-    out = []
-    for idx in range(3):
-        idxs: list[int] = []
-        for g in assigned[idx]:
-            idxs.extend(by_group[g])
-        out.append(sorted(idxs))
-    return out[0], out[1], out[2]
 
 
 def _judge_eval(config, prompts, seed=42, gold_map=None, groups=None):

@@ -67,9 +67,6 @@ class PolicyDecision:
     enrich: bool = False      # recorded only; GER is shadow-only in M3
     applied_ids: list = field(default_factory=list)
 
-    def any_applied(self) -> bool:
-        return bool(self.applied_ids)
-
 
 class PolicyEngine:
     """Matches policies against a request/context and aggregates their actions."""

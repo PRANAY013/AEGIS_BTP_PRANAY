@@ -10,7 +10,6 @@ real-world ATP accuracy. Uncalibrated artifacts fail closed in the gateway.
 """
 from __future__ import annotations
 
-import hashlib
 from collections import defaultdict
 from typing import Callable, Optional
 
@@ -30,24 +29,11 @@ from .schema import (
     KIND_LLM,
     OUTCOME_FAIL,
 )
+from .stats import grouped_split_map
 
 
-def _grouped_split(groups: list[str], seed: int = 42) -> dict[str, str]:
-    """Deterministic 40/20/40 group-disjoint split by stable group hash."""
-    order = sorted(groups, key=lambda g: hashlib.sha256(
-        f"{seed}|{g}".encode()).hexdigest())
-    n = len(order)
-    n_cal = max(1, int(0.2 * n))
-    n_test = max(1, int(0.4 * n))
-    out: dict[str, str] = {}
-    for i, g in enumerate(order):
-        if i < n_cal:
-            out[g] = "cal"
-        elif i < n_cal + n_test:
-            out[g] = "test"
-        else:
-            out[g] = "train"
-    return out
+# Grouped-split logic lives in stats.py; alias keeps the historical name.
+_grouped_split = grouped_split_map
 
 
 def build_atp_dataset(store, *, config=None, embedder=None,
