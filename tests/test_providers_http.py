@@ -8,6 +8,8 @@ import pytest
 from aegis.config import AegisConfig
 from aegis.providers import (
     ChatRequest,
+    ChatResponse,
+    DualProvider,
     LocalLLMProvider,
     OpenAICompatibleProvider,
     canonical_answer,
@@ -275,6 +277,80 @@ def test_content_parts_response_text_extracted():
     p = OpenAICompatibleProvider(base_url="http://test.local/v1", client=client)
     r = p.complete(ChatRequest(model="m", messages=[{"role": "user", "content": "q"}]))
     assert r.text == "hello\nworld"
+
+
+class _RecordingProvider:
+    def __init__(self, tag):
+        self.tag = tag
+        self.requests = []
+        self.closed = 0
+
+    def complete(self, request):
+        self.requests.append(request)
+        return ChatResponse(text=self.tag, model=request.model)
+
+    def close(self):
+        self.closed += 1
+
+
+def test_dual_provider_routes_by_route_then_model():
+    small, large = _RecordingProvider("S"), _RecordingProvider("L")
+    dual = DualProvider(small, large, small_model="sm", large_model="lm")
+    req_small_model = ChatRequest(model="sm", messages=[{"role": "user", "content": "x"}])
+    req_large_model = ChatRequest(model="lm", messages=[{"role": "user", "content": "x"}])
+    assert dual.complete(req_small_model).text == "S"
+    assert dual.complete(req_large_model).text == "L"
+    # explicit route wins over model-name matching
+    assert dual.complete_route(req_large_model, route="small").text == "S"
+    assert dual.complete_route(req_small_model, route="large").text == "L"
+    dual.close()
+    dual.close()  # idempotent enough: each underlying closed once per call set
+    assert small.closed >= 1 and large.closed >= 1
+
+
+def test_dual_provider_close_shared_provider_once():
+    shared = _RecordingProvider("X")
+    dual = DualProvider(shared, shared, small_model="a", large_model="b")
+    dual.close()
+    assert shared.closed == 1
+
+
+def test_get_provider_dual_hybrid_local_plus_cloud(monkeypatch):
+    monkeypatch.delenv("AEGIS_LOCAL_BASE_URL", raising=False)
+    monkeypatch.delenv("AEGIS_BASE_URL", raising=False)
+    monkeypatch.setenv("AEGIS_API_KEY", "k")
+    cfg = AegisConfig(
+        provider="mock",
+        small_provider="local", large_provider="openai",
+        small_base_url="http://localhost:8001/v1",
+        large_base_url="https://api.example.com/v1",
+        small_model="qwen2.5:1.5b", large_model="openai/gpt-oss-120b",
+    )
+    p = get_provider(cfg)
+    try:
+        assert isinstance(p, DualProvider)
+        assert isinstance(p.small, LocalLLMProvider)
+        assert isinstance(p.large, OpenAICompatibleProvider)
+        assert not isinstance(p.large, LocalLLMProvider)
+        assert p.small.base_url == "http://localhost:8001/v1"
+        assert p.large.base_url == "https://api.example.com/v1"
+        assert p.small_model == "qwen2.5:1.5b"
+        assert p.large_model == "openai/gpt-oss-120b"
+    finally:
+        p.close()
+
+
+def test_config_pricing_overrides_builtin_table():
+    c = _client()
+    p = OpenAICompatibleProvider(
+        base_url="http://test.local/v1", client=c,
+        pricing={"mock-large": (0.01, 0.02), "custom/model": (0.001, 0.003)},
+    )
+    # _handler reports 11 in / 7 out tokens
+    r = p.complete(ChatRequest(model="mock-large", messages=[{"role": "user", "content": "hi"}]))
+    assert r.cost == pytest.approx(11 / 1000 * 0.01 + 7 / 1000 * 0.02)
+    r2 = p.complete(ChatRequest(model="custom/model", messages=[{"role": "user", "content": "hi"}]))
+    assert r2.cost == pytest.approx(11 / 1000 * 0.001 + 7 / 1000 * 0.003)
 
 
 def test_unknown_provider_and_missing_base_url_fail_loudly(monkeypatch):

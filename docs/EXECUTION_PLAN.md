@@ -33,14 +33,22 @@ measurable gate; a step is only checked off when its gate passes on the repo.
   `make ... PRESET=qwen`) for live scripts + tool agent + BFCL; Qwen preset sets
   `reasoning_effort=none` (needed for reliable forced tool calls on Groq).
 
-## Step 3 · M2 — Dual serving + measured overhead
-- [ ] `DualProvider` (`small_provider`/`large_provider`, bases), nested
+## Step 3 · M2 — Dual serving + measured overhead  ✅ DONE (2026-12-30)
+- [x] `DualProvider` (`small_provider`/`large_provider`, bases), nested
       `[pricing]` config, `cognitive_budget_ms`.
-- [ ] Measure per-stage `cognitive_latency_ms` in `Decision`; replace hardcoded
-      `HIT_OVERHEAD_MS = 5.0` in `eval_plane_a.py`.
-- [ ] `GET /health` (non-blocking probe), `GET /v1/models` (`aegis-auto`, small,
-      large).
-- Gate: p95 control-plane overhead ≤ 15 ms on CPU.
+- [x] Per-stage `cognitive_latency_ms` measured in `Decision` (persisted via
+      additive SQLite migration); hardcoded `HIT_OVERHEAD_MS` removed —
+      `eval_plane_a` replays each span's measured overhead (median/timed-embed
+      fallbacks only for legacy spans with no recorded decision).
+- [x] `GET /health` (bounded 1s `/models` probe per backend, no generation),
+      `GET /v1/models` (`aegis-auto`, small, large; deduped when equal).
+- Gate: ✅ p95 control-plane overhead `0.113 ms` (300-request Tier-B gateway
+  run; budget 15 ms, 0 overruns). Live dual smoke on Groq (small
+  `gpt-oss-20b` → easy prompt, large `qwen3.8-27b` → budget-forced) passed;
+  `/health` reported both backends reachable + listed.
+- Caveat: `reasoning_effort` is global per config (Qwen preset sets `"none"`);
+  mixed-family dual serving must leave it empty — GPT-OSS rejects `"none"`
+  with HTTP 400 (verified live). Per-route effort is a possible refinement.
 
 ## Step 4 · M3 — ATP + GER closed loop
 - [ ] Schema v2 migration (SQLite WAL): Span/Edge/Decision fields from spec §7;

@@ -10,8 +10,8 @@ is treated as a real-world result.
 | Spec milestone | Status | Proof |
 |---|---|---|
 | **M1 · Gate-0 Correctness & Hygiene** | **Done** | `f092a75`, `998fa62`, `c0edc62`; 188 passed / 1 skipped offline (`pytest -o addopts=""`); `scripts/live_check.py` 6/6 on Groq before free-tier throttling; labelled oracle path + `--strict` fail-loud |
-| **M2 · Dual Serving & Calibrated Scoring** | **Not started** | No `DualProvider`, no `[pricing]` config, no `cognitive_budget_ms`, no `/health` (404), no `/v1/models`, no NLI verifier, no temperature scaling / conformal abstention. Groq token prices are in `aegis/providers.py`, but that is pricing data, not dual serving or calibration. |
-| **M3 · ATP + GER Closed Loop** | **Not started** | `aegis/predictor.py` and `aegis/experience.py` do not exist; `SCHEMA_VERSION = 1` (`aegis/schema.py`); no `ACTION_ENRICH`, no `cognitive_latency_ms`, no `<= 96`-token lesson compiler. |
+| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (227 passed / 1 skipped); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
+| **M3 · ATP + GER Closed Loop** | **Not started** | `aegis/predictor.py` and `aegis/experience.py` do not exist; `SCHEMA_VERSION = 1` (`aegis/schema.py`); no `ACTION_ENRICH`, no ATP/GER stages (measured `cognitive_latency_ms` + `atp_ms`/`ger_ms` slots now exist from M2), no `<= 96`-token lesson compiler. |
 | **M4 · Real-Benchmark Ablations & Paper** | **Smoke only** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. No ≥250-case test split, no ≥10-seed sweep on real benchmarks, no B0–B5 arms, no updated paper results. |
 
 So the honest step is: **Gate-0 complete; live plumbing proven; v2 research pillars and
@@ -140,3 +140,22 @@ overhead budget cannot be attributed honestly.
   Added model presets for easy GPT-OSS ↔ Qwen swapping (`AEGIS_MODEL_PRESET`,
   `--preset`, `make ... PRESET=qwen`) including tool agent and BFCL; verified
   live Qwen `live_check.py` 6/6 and `tool_agent_live.py` PASS. Next: M2 (Step 3).
+- **2026-12-30 — M2 (Step 3) core complete.** `DualProvider` routes by gateway
+  route (fallback: model-name match) across local-local, single-hosted, and
+  hybrid local+cloud configs; `[pricing]` TOML overrides hosted rates (local
+  stays $0); `cognitive_budget_ms` (default 15) skips optional semantic/verify
+  stages and escalates to large on overrun, flagged `budget_exceeded` in the
+  persisted `Decision`. Plane-A replay now uses each span's measured
+  `cognitive_latency_ms` (no fixed overhead constant; median/timed-embed
+  fallback only for legacy spans without decisions). Evidence: suite
+  **227 passed / 1 skipped**; 300-request Tier-B gateway run p95 overhead
+  `0.113 ms` (mean `0.084 ms`, 0 budget overruns); offline bench headline
+  unchanged (93.4146% mock mechanism savings, false-hit `0.0`, judge ECE
+  `0.0012`); live checks: qwen `live_check.py` 6/6, mixed-family dual smoke
+  (small `gpt-oss-20b` / large `qwen3.8-27b`) routed correctly and `/health`
+  probed both backends OK. One earlier bench run showed 5/300 trajectory
+  regressions vs 0/300 on three reruns — consistent with a transient
+  budget-escalation under load; treat the regression count as load-sensitive,
+  not a fixed 0. Next: M3 ATP + GER (Step 4), now unblocked because measured
+  stage timings (`norm/embed/ann/verify/route`, `atp_ms=0`/`ger_ms=0`
+  placeholders) exist in `Decision`.

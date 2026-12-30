@@ -72,6 +72,9 @@ class ChatResult:
     fail_open: bool
     policy_applied: Optional[str]   # comma-joined applied policy ids, or None
     origin_route: Optional[str] = None  # route that originally produced a cache hit
+    cognitive_latency_ms: float = 0.0   # measured control-plane overhead (pre-provider)
+    budget_exceeded: bool = False
+    stage_latency_ms: dict = None  # type: ignore[assignment]
 
 
 def _hit_copy(resp: ChatResponse, overhead_ms: float) -> ChatResponse:
@@ -133,7 +136,9 @@ class Gateway:
             "large_routes": 0,
             "fail_open_count": 0,
             "cost_saved": 0.0,
+            "budget_exceeded_count": 0,
         }
+        self._cognitive_samples: list[float] = []
 
     # ------------------------------------------------------------------ chat
     def chat(self, messages: list[dict], *, trace_id: str, session_id: str,
@@ -169,11 +174,23 @@ class Gateway:
             )
             return self._fail_open(messages, **kwargs)
 
-    def _call_provider(self, request: ChatRequest) -> ChatResponse:
+    def _call_provider(self, request: ChatRequest, *, route: Optional[str] = None) -> ChatResponse:
         try:
+            complete_route = getattr(self.provider, "complete_route", None)
+            if callable(complete_route):
+                return complete_route(request, route=route)
             return self.provider.complete(request)
         except Exception as exc:
             raise _provider_error(exc) from exc
+
+    def _budget_ms(self) -> float:
+        try:
+            return float(getattr(self.config, "cognitive_budget_ms", 15.0))
+        except (TypeError, ValueError):
+            return 15.0
+
+    def _elapsed_ms(self, t0: float) -> float:
+        return (time.perf_counter() - t0) * 1000.0
 
     def _chat_impl(self, messages, *, trace_id, session_id, agent_id,
                    requested_model, parent_id, cache_mode, tools, tool_choice,
@@ -181,6 +198,12 @@ class Gateway:
                    seed, reasoning_effort=None) -> ChatResult:
         tools = tools or []
         namespace = getattr(self.config, "namespace", "default")
+        budget_ms = self._budget_ms()
+        stages: dict[str, float] = {"norm_ms": 0.0, "embed_ms": 0.0, "ann_ms": 0.0,
+                                    "verify_ms": 0.0, "route_ms": 0.0,
+                                    "atp_ms": 0.0, "ger_ms": 0.0}
+        budget_exceeded = False
+        t0 = time.perf_counter()
         # Cache identity uses the REQUESTED model (or explicit "auto"), never the
         # routed model, so tiny-model output cannot poison a large-model key.
         req = ChatRequest(
@@ -190,13 +213,16 @@ class Gateway:
             seed=seed, reasoning_effort=reasoning_effort,
         )
 
-        # 1) keys + embedding, timing the embedding so hit latency is honest.
+        # 1) keys + embedding, timing each stage so hit latency is honest.
+        t_stage = time.perf_counter()
         ekey = exact_key(req, namespace=namespace, agent_id=agent_id)
         scope = cache_scope(req, namespace=namespace, agent_id=agent_id)
         fp = request_fingerprint(req)
         stext = semantic_text(req)
-        t0 = time.perf_counter()
+        stages["norm_ms"] = (time.perf_counter() - t_stage) * 1000.0
+        t_stage = time.perf_counter()
         embedding = self.embedder.embed(stext)
+        stages["embed_ms"] = (time.perf_counter() - t_stage) * 1000.0
 
         # 2) resolve cache mode + policy (shadow vs enforce).
         mode = cache_mode or self.config.default_cache_mode
@@ -215,41 +241,53 @@ class Gateway:
         verifier_pass: Optional[bool] = None
         served: Optional[ChatResponse] = None
         route = ROUTE_LARGE
+        cognitive_ms = self._elapsed_ms(t0)
 
         # 3) exact cache (always safe) — consulted for exact/semantic modes.
         if mode in ("exact", "semantic"):
             hit_resp = self.exact_cache.get(ekey)
             if hit_resp is not None:
-                overhead = (time.perf_counter() - t0) * 1000.0
-                served = _hit_copy(hit_resp, overhead)
+                cognitive_ms = self._elapsed_ms(t0)
+                served = _hit_copy(hit_resp, cognitive_ms)
                 cache_result = CACHE_EXACT_HIT
                 route = hit_resp.origin_route or ROUTE_LARGE
                 self._metrics["exact_hits"] += 1
                 self._metrics["cost_saved"] += hit_resp.cost  # money avoided
             # 4) semantic cache (opt-in) — only if no exact hit and mode==semantic.
             elif mode == "semantic":
-                hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(
-                    stext, embedding, scope=scope, tools=tools
-                )
-                similarity = sim
-                if hit:
-                    overhead = (time.perf_counter() - t0) * 1000.0
-                    served = _hit_copy(cresp, overhead)
-                    cache_result = CACHE_SEMANTIC_HIT
-                    route = cresp.origin_route or ROUTE_LARGE
-                    verifier_pass = True
-                    self._metrics["semantic_hits"] += 1
-                    self._metrics["cost_saved"] += cresp.cost
+                if self._elapsed_ms(t0) > budget_ms:
+                    # Budget spent before the optional ANN/verify stages: skip
+                    # them and escalate to the large model (DESIGN.md §6.1).
+                    budget_exceeded = True
                 else:
-                    # verifier failed => vpass is False; below threshold => None.
-                    verifier_pass = vpass
+                    hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(
+                        stext, embedding, scope=scope, tools=tools, timings=stages
+                    )
+                    similarity = sim
+                    if hit:
+                        cognitive_ms = self._elapsed_ms(t0)
+                        served = _hit_copy(cresp, cognitive_ms)
+                        cache_result = CACHE_SEMANTIC_HIT
+                        route = cresp.origin_route or ROUTE_LARGE
+                        verifier_pass = True
+                        self._metrics["semantic_hits"] += 1
+                        self._metrics["cost_saved"] += cresp.cost
+                    else:
+                        # verifier failed => vpass is False; below threshold => None.
+                        verifier_pass = vpass
 
         # 5) miss: route, call the provider, populate both caches.
         if served is None:
-            if force_small:
+            if self._elapsed_ms(t0) > budget_ms:
+                budget_exceeded = True
+            if budget_exceeded:
+                route = ROUTE_LARGE
+            elif force_small:
                 route = ROUTE_SMALL
             else:
+                t_stage = time.perf_counter()
                 route, _conf = self.router.route(req)
+                stages["route_ms"] = (time.perf_counter() - t_stage) * 1000.0
             call_model = self.config.small_model if route == ROUTE_SMALL else self.config.large_model
             call_req = ChatRequest(
                 model=call_model, messages=messages, tools=tools,
@@ -257,17 +295,29 @@ class Gateway:
                 max_tokens=max_tokens, stop=stop, response_format=response_format,
                 seed=seed, reasoning_effort=reasoning_effort,
             )
-            resp = self._call_provider(call_req)
+            # Measured control-plane overhead ends at the provider boundary.
+            cognitive_ms = self._elapsed_ms(t0)
+            if cognitive_ms > budget_ms:
+                budget_exceeded = True
+                if route == ROUTE_SMALL:
+                    route = ROUTE_LARGE
+                    call_model = self.config.large_model
+                    call_req = dataclasses.replace(call_req, model=call_model)
+            resp = self._call_provider(call_req, route=route)
             resp = dataclasses.replace(resp, origin_route=route)
             served = resp
             cache_result = CACHE_MISS
             # Populate caches with the ORIGINAL response (real cost preserved for
             # future savings accounting), stored under the request-scoped,
-            # agent/namespace/toolset/param-isolated key + origin route.
+            # agent/namespace/toolset/param-isolated key + scope.
             self.exact_cache.put(ekey, resp)
             self.semantic_cache.put(stext, embedding, resp, scope=scope, tools=tools)
             self._metrics["misses"] += 1
             self._metrics["small_routes" if route == ROUTE_SMALL else "large_routes"] += 1
+
+        if cognitive_ms > budget_ms:
+            budget_exceeded = True
+        stages["total_ms"] = float(cognitive_ms)
 
         # 6) persist span + decision.
         span_id = self._record(
@@ -276,11 +326,17 @@ class Gateway:
             cache_result=cache_result, similarity=similarity,
             verifier_pass=verifier_pass, route=route, policy_applied=policy_applied,
             shadow=shadow, fail_open=False,
+            cognitive_latency_ms=float(cognitive_ms),
+            budget_exceeded=bool(budget_exceeded),
+            stage_latency_ms=dict(stages),
         )
         return ChatResult(
             response=served, span_id=span_id, cache_result=cache_result,
             route_chosen=route, similarity=similarity, verifier_pass=verifier_pass,
             fail_open=False, policy_applied=policy_applied, origin_route=route,
+            cognitive_latency_ms=float(cognitive_ms),
+            budget_exceeded=bool(budget_exceeded),
+            stage_latency_ms=dict(stages),
         )
 
     def _fail_open(self, messages, *, trace_id, session_id, agent_id, parent_id,
@@ -300,7 +356,7 @@ class Gateway:
         )
         # Direct fallback to the large model. If the upstream also fails, raise
         # ProviderError (HTTP 502/503) instead of returning an empty 200.
-        served = self._call_provider(req)
+        served = self._call_provider(req, route=ROUTE_LARGE)
         # Best-effort keys/embedding; guarded so recording can't re-raise.
         try:
             namespace = getattr(self.config, "namespace", "default")
@@ -324,7 +380,12 @@ class Gateway:
 
     def _record(self, *, trace_id, parent_id, served, req, ekey, fp, embedding,
                 messages, cache_result, similarity, verifier_pass, route,
-                policy_applied, shadow, fail_open) -> str:
+                policy_applied, shadow, fail_open,
+                cognitive_latency_ms: float = 0.0, budget_exceeded: bool = False,
+                stage_latency_ms: Optional[dict] = None) -> str:
+        self._cognitive_samples.append(float(cognitive_latency_ms or 0.0))
+        if budget_exceeded:
+            self._metrics["budget_exceeded_count"] += 1
         span_id = new_id("sp_")
         emb_list = None
         if embedding is not None:
@@ -369,8 +430,94 @@ class Gateway:
             policy_applied=policy_applied,
             shadow=shadow,
             fail_open=fail_open,
+            cognitive_latency_ms=float(cognitive_latency_ms or 0.0),
+            budget_exceeded=bool(budget_exceeded),
+            stage_latency_ms=dict(stage_latency_ms or {"total_ms": float(cognitive_latency_ms or 0.0)}),
         ))
         return span_id
+
+    def health(self, *, probe_timeout_s: float = 1.0) -> dict:
+        """Non-blocking liveness/readiness snapshot (DESIGN.md §4.2).
+
+        Never calls generation. For HTTP backends it issues one bounded
+        ``GET /models`` probe (default 1s) and, when the model list is
+        available, checks the configured model is warm/listed. Mock and
+        injected test providers report ``reachable=None`` (probe unsupported)
+        rather than faking a network result.
+        """
+        def _probe(label: str, provider) -> dict:
+            info: dict[str, Any] = {
+                "backend": label,
+                "provider_type": type(provider).__name__,
+                "reachable": None,
+                "model_listed": None,
+                "detail": "probe_not_supported",
+            }
+            if type(provider).__name__ == "MockProvider":
+                info["reachable"] = True
+                info["model_listed"] = True
+                info["detail"] = "mock_offline"
+                return info
+            client = getattr(provider, "_client", None)
+            base = getattr(provider, "base_url", "") or ""
+            if client is None or not hasattr(client, "get"):
+                return info
+            info["base_url"] = base
+            info["detail"] = "probe_failed"
+            try:
+                resp = client.get("/models", timeout=probe_timeout_s)
+                if getattr(resp, "status_code", 0) == 200:
+                    info["reachable"] = True
+                    info["detail"] = "ok"
+                    wanted = (self.config.small_model if label == "small"
+                              else self.config.large_model)
+                    try:
+                        ids = [str(d.get("id")) for d in resp.json().get("data", [])
+                               if isinstance(d, dict)]
+                    except Exception:
+                        ids = []
+                    if ids:
+                        info["model_listed"] = wanted in ids
+                else:
+                    info["reachable"] = False
+                    info["detail"] = f"http_{getattr(resp, 'status_code', '?')}"
+            except Exception as exc:  # bounded probe failure is data, not a crash
+                info["reachable"] = False
+                info["detail"] = f"{type(exc).__name__}: {exc}"
+            return info
+
+        backends: list[dict]
+        if hasattr(self.provider, "small") and hasattr(self.provider, "large"):
+            backends = [_probe("small", self.provider.small),
+                        _probe("large", self.provider.large)]
+        else:
+            backends = [_probe("provider", self.provider)]
+        degraded = any(b.get("reachable") is False for b in backends)
+        return {
+            "status": "degraded" if degraded else "ok",
+            "backends": backends,
+            "small_model": getattr(self.config, "small_model", ""),
+            "large_model": getattr(self.config, "large_model", ""),
+            "provider": getattr(self.config, "provider", ""),
+            "small_provider": getattr(self.config, "small_provider", "") or None,
+            "large_provider": getattr(self.config, "large_provider", "") or None,
+            "cognitive_budget_ms": self._budget_ms(),
+            "metrics": self.metrics(),
+        }
+
+    def models(self) -> dict:
+        """OpenAI-shaped model list: ``aegis-auto`` + configured small/large."""
+        ids: list[str] = []
+        for mid in ("aegis-auto",
+                    getattr(self.config, "small_model", ""),
+                    getattr(self.config, "large_model", "")):
+            if mid and mid not in ids:
+                ids.append(mid)
+        return {
+            "object": "list",
+            "data": [{"id": mid, "object": "model", "owned_by": "aegis",
+                      "created": 0} for mid in ids],
+        }
 
     def metrics(self) -> dict:
         """Snapshot of counters plus derived rates (DESIGN.md §11.8).
@@ -382,6 +529,21 @@ class Gateway:
         requests = max(m["requests"], 1)
         m["fail_open_rate"] = m["fail_open_count"] / requests
         m["cache_hit_rate"] = (m["exact_hits"] + m["semantic_hits"]) / requests
+        m["budget_exceeded_rate"] = m.get("budget_exceeded_count", 0) / requests
+        samples = sorted(self._cognitive_samples)
+        if samples:
+            def _pct(p: float) -> float:
+                idx = min(len(samples) - 1, max(0, int(p * len(samples))))
+                return float(samples[idx])
+            m["cognitive_latency_p50_ms"] = _pct(0.50)
+            m["cognitive_latency_p95_ms"] = _pct(0.95)
+            m["cognitive_latency_max_ms"] = float(samples[-1])
+            m["cognitive_latency_mean_ms"] = float(sum(samples) / len(samples))
+        else:
+            m["cognitive_latency_p50_ms"] = 0.0
+            m["cognitive_latency_p95_ms"] = 0.0
+            m["cognitive_latency_max_ms"] = 0.0
+            m["cognitive_latency_mean_ms"] = 0.0
         threshold = getattr(self.config, "fail_open_warn_threshold",
                             FAIL_OPEN_WARN_THRESHOLD)
         if m["fail_open_rate"] > threshold:
@@ -538,6 +700,9 @@ def build_app(gateway: "Gateway"):
                 "policy_applied": result.policy_applied,
                 "cost": r.cost,
                 "latency_ms": r.latency_ms,
+                "cognitive_latency_ms": result.cognitive_latency_ms,
+                "budget_exceeded": result.budget_exceeded,
+                "stage_latency_ms": result.stage_latency_ms or {},
             },
         }
 
@@ -554,6 +719,9 @@ def build_app(gateway: "Gateway"):
             ("aegis_fail_open_rate", "fail_open_count / requests", m["fail_open_rate"]),
             ("aegis_cache_hit_rate", "(exact+semantic) / requests", m["cache_hit_rate"]),
             ("aegis_cost_saved", "original cost avoided by hits", m["cost_saved"]),
+            ("aegis_cognitive_latency_p95_ms", "p95 measured control-plane overhead ms", m.get("cognitive_latency_p95_ms", 0.0)),
+            ("aegis_budget_exceeded_count", "requests exceeding cognitive budget", m.get("budget_exceeded_count", 0)),
+            ("aegis_budget_exceeded_rate", "budget_exceeded_count / requests", m.get("budget_exceeded_rate", 0.0)),
         ]
         lines: list[str] = []
         for name, help_text, value in gauges:
@@ -567,6 +735,18 @@ def build_app(gateway: "Gateway"):
     async def stats():
         """The full metrics dict as JSON (superset of the Prometheus gauges)."""
         return gateway.metrics()
+
+    @app.get("/health")
+    async def health():
+        """Liveness + bounded backend probe (never calls generation)."""
+        import asyncio
+
+        return await asyncio.to_thread(gateway.health)
+
+    @app.get("/v1/models")
+    async def list_models():
+        """OpenAI-shaped model list: aegis-auto, small_model, large_model."""
+        return gateway.models()
 
     @app.get("/admin/policies")
     async def get_policies():

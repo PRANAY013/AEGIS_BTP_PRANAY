@@ -277,3 +277,108 @@ def test_determinism_same_input_same_text(tmp_path):
     r2 = gw.chat(_msgs("deterministic?"), trace_id="t", session_id="s",
                  agent_id="a", cache_mode="off")
     assert r1.response.text == r2.response.text
+
+
+# --------------------------------------------------------------- M2 measured overhead
+def test_miss_records_measured_cognitive_latency(tmp_path):
+    gw, store = _gateway(tmp_path)
+    res = _chat(gw, "measure me please", cache_mode="exact")
+    assert res.cognitive_latency_ms > 0.0
+    assert res.budget_exceeded is False
+    assert set(res.stage_latency_ms) >= {"norm_ms", "embed_ms", "total_ms"}
+    assert res.stage_latency_ms["total_ms"] == pytest.approx(res.cognitive_latency_ms)
+    dec = store.decision_for(res.span_id)
+    assert dec is not None
+    assert dec.cognitive_latency_ms == pytest.approx(res.cognitive_latency_ms)
+    assert dec.budget_exceeded is False
+    assert dec.stage_latency_ms["embed_ms"] >= 0.0
+    m = gw.metrics()
+    assert m["cognitive_latency_p95_ms"] >= 0.0
+    assert m["budget_exceeded_count"] == 0
+
+
+def test_hit_latency_is_measured_cognitive_overhead(tmp_path):
+    gw, _ = _gateway(tmp_path)
+    _chat(gw, "hit latency prompt", cache_mode="exact")
+    hit = _chat(gw, "hit latency prompt", cache_mode="exact")
+    assert hit.cache_result == CACHE_EXACT_HIT
+    assert hit.response.latency_ms == pytest.approx(hit.cognitive_latency_ms)
+    assert hit.response.latency_ms > 0.0
+
+
+def test_zero_budget_escalates_to_large_and_flags_decision(tmp_path):
+    gw, store = _gateway(tmp_path, cognitive_budget_ms=0.0)
+    res = _chat(gw, "hi", cache_mode="exact")  # would normally down-route small
+    assert res.route_chosen != ROUTE_SMALL
+    assert res.response.model == gw.config.large_model
+    assert res.budget_exceeded is True
+    dec = store.decision_for(res.span_id)
+    assert dec is not None and dec.budget_exceeded is True
+    assert gw.metrics()["budget_exceeded_count"] >= 1
+
+
+def test_dual_provider_receives_routed_calls(tmp_path):
+    from aegis.providers import ChatResponse, DualProvider
+
+    class _Rec:
+        def __init__(self, tag):
+            self.tag = tag
+            self.models = []
+
+        def complete(self, request):
+            self.models.append(request.model)
+            return ChatResponse(text=self.tag, model=request.model)
+
+    small, large = _Rec("small-answer"), _Rec("large-answer")
+    cfg = AegisConfig(db_path=os.path.join(tmp_path, "dual.sqlite"),
+                      small_model="sm-model", large_model="lg-model")
+    dual = DualProvider(small, large, small_model="sm-model", large_model="lg-model")
+    gw = Gateway(cfg, TraceStore(cfg.db_path), provider=dual)
+    easy = _chat(gw, "hi", cache_mode="off")
+    assert easy.route_chosen == ROUTE_SMALL
+    assert small.models == ["sm-model"] and large.models == []
+    # budget overrun forces the large backend even for an easy prompt
+    cfg2 = AegisConfig(db_path=os.path.join(tmp_path, "dual2.sqlite"),
+                       small_model="sm-model", large_model="lg-model",
+                       cognitive_budget_ms=0.0)
+    gw2 = Gateway(cfg2, TraceStore(cfg2.db_path), provider=dual)
+    hard = _chat(gw2, "hi", cache_mode="off")
+    assert hard.route_chosen != ROUTE_SMALL
+    assert large.models == ["lg-model"]
+
+
+def test_store_migrates_legacy_decisions_schema(tmp_path):
+    import sqlite3
+
+    from aegis.schema import Decision
+
+    path = os.path.join(tmp_path, "legacy.sqlite")
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """CREATE TABLE decisions (
+             span_id TEXT PRIMARY KEY, trace_id TEXT, cache_result TEXT, similarity REAL,
+             verifier_pass INTEGER, route_chosen TEXT, policy_applied TEXT, shadow INTEGER,
+             fail_open INTEGER)"""
+    )
+    conn.execute(
+        "INSERT INTO decisions VALUES ('sp_old','tr1','miss',0.0,NULL,'large',NULL,1,0)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = TraceStore(path)  # opening migrates additively
+    old = store.decision_for("sp_old")
+    assert old is not None
+    assert old.cognitive_latency_ms == 0.0 and old.budget_exceeded is False
+    assert old.stage_latency_ms == {}
+
+    store.add_decision(Decision(
+        span_id="sp_new", trace_id="tr1", cache_result="miss",
+        cognitive_latency_ms=1.25, budget_exceeded=True,
+        stage_latency_ms={"embed_ms": 0.5, "total_ms": 1.25},
+    ))
+    new = store.decision_for("sp_new")
+    assert new is not None
+    assert new.cognitive_latency_ms == pytest.approx(1.25)
+    assert new.budget_exceeded is True
+    assert new.stage_latency_ms["total_ms"] == pytest.approx(1.25)

@@ -22,6 +22,13 @@ cache_max_entries = 10000
 provider = "mock"        # "mock" (offline, free, deterministic) | "local"/"ollama" | "openai" | "anthropic" | "azure"
 provider_base_url = ""   # e.g. "https://api.groq.com/openai/v1" for hosted OpenAI-compatible endpoints
 local_base_url = "http://localhost:11434/v1"   # Ollama / LM Studio / llama.cpp / vLLM
+# Dual serving (optional): set any of these to route small/large via different
+# backends (e.g. small_provider="local", large_provider="openai"). Empty = use
+# `provider`/`provider_base_url` for both sides.
+small_provider = ""      # "" | "mock" | "local"/"ollama" | "openai" | "anthropic" | "azure"
+large_provider = ""
+small_base_url = ""      # e.g. "http://localhost:8001/v1" (vLLM small port)
+large_base_url = ""      # e.g. "http://localhost:8002/v1" (vLLM large port)
 small_model = "mock-small"
 large_model = "mock-large"
 model_preset = ""                 # "" | "gpt-oss" | "qwen" (override via AEGIS_MODEL_PRESET)
@@ -29,8 +36,14 @@ provider_max_retries = 3          # bounded retries on 429 / 5xx / timeout only
 provider_retry_backoff_s = 0.5    # exponential backoff base (equal jitter)
 provider_retry_max_s = 8.0        # cap per wait (and Retry-After cap)
 
+# Optional per-model USD-per-1k-token rates overriding providers.PRICING for
+# hosted providers. Local providers are always $0. Uncomment to override:
+# [pricing]
+# "openai/gpt-oss-120b" = { input = 0.00033, output = 0.00071 }
+
 [gateway]
 allow_insecure_local_admin = false   # local-dev opt-in only; admin writes fail closed by default
+cognitive_budget_ms = 15.0           # control-plane budget; overruns escalate to large (DESIGN.md §6.1)
 
 [router]
 router = "heuristic"     # "heuristic" (default) | "judge_gated"

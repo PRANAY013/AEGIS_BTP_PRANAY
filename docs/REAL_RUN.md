@@ -116,6 +116,36 @@ make bfcl-direct PRESET=qwen
 Explicit `AEGIS_SMALL_MODEL` / `AEGIS_LARGE_MODEL` in the caller's shell override
 the preset per field (so you can mix families).
 
+### Dual serving (different backends per route)
+
+Point small and large at different stacks (local + cloud hybrid, or two vLLM
+ports) without code changes:
+
+```dotenv
+AEGIS_SMALL_PROVIDER=local
+AEGIS_LARGE_PROVIDER=openai
+AEGIS_SMALL_BASE_URL=http://localhost:11434/v1
+AEGIS_LARGE_BASE_URL=https://api.groq.com/openai/v1
+```
+
+Equivalent `aegis.toml` keys: `small_provider`, `large_provider`,
+`small_base_url`, `large_base_url`. Per-model hosted rates can override the
+built-in table via a `[pricing]` table (USD per 1k tokens; local stays $0):
+
+```toml
+[pricing]
+"openai/gpt-oss-120b" = { input = 0.00033, output = 0.00071 }
+```
+
+Ops endpoints: `GET /health` (bounded 1s `/models` probe per backend, never
+calls generation) and `GET /v1/models` (`aegis-auto` + small + large).
+Control-plane budget: `AEGIS_COGNITIVE_BUDGET_MS` (default `15.0`); overruns
+skip optional stages, escalate to large, and are flagged in `Decision`.
+
+Caveat (verified live): `reasoning_effort` is global per config. The qwen
+preset sets `"none"`, which GPT-OSS rejects (HTTP 400), so mixed-family dual
+configs must leave `AEGIS_REASONING_EFFORT` empty.
+
 ### 3c. Tool agent and BFCL v3 smoke paths
 
 ```bash

@@ -206,21 +206,29 @@ class OpenAICompatibleProvider:
         retry_max_s: float = 8.0,
         sleep=None,
         rand=None,
+        pricing: Optional[dict] = None,
     ):
         import httpx  # lazy
 
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self.base_url = base_url
         self._client = client or httpx.Client(base_url=base_url, timeout=timeout, headers=headers)
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self.retry_max_s = max(0.0, float(retry_max_s))
         self._sleep = sleep or time.sleep
         self._rand = rand or random.random
+        # config [pricing] rates override the built-in table (per 1k tokens)
+        self.pricing = {
+            str(k): (float(v[0]), float(v[1])) for k, v in (pricing or {}).items()
+        }
 
     def _price(self, model: str, tin: int, tout: int) -> float:
         if self._free:
             return 0.0  # local model -> negligible runtime cost (the AEGIS thesis)
-        in_price, out_price = PRICING.get(model, DEFAULT_PRICE)
+        in_price, out_price = self.pricing.get(
+            model, PRICING.get(model, DEFAULT_PRICE)
+        )
         return (tin / 1000.0) * in_price + (tout / 1000.0) * out_price
 
     @staticmethod
@@ -345,33 +353,123 @@ class LocalLLMProvider(OpenAICompatibleProvider):
                          **retry_kwargs)
 
 
+class DualProvider:
+    """Route requests to a small and/or large backend provider.
+
+    Supports the v2 serving topologies in DESIGN.md §4.2 (local-local for
+    Ollama/vLLM dual ports, or hybrid local-small + cloud-large). ``small`` and
+    ``large`` may even be the same provider object. Routing prefers the explicit
+    ``route`` supplied by the gateway; when absent it falls back to matching the
+    request model against the configured small/large model names.
+    """
+
+    def __init__(self, small: LLMProvider, large: LLMProvider,
+                 small_model: str = "", large_model: str = ""):
+        self.small = small
+        self.large = large
+        self.small_model = small_model
+        self.large_model = large_model
+
+    def provider_for(self, model: str, route: Optional[str] = None) -> LLMProvider:
+        if route == "small":
+            return self.small
+        if route == "large":
+            return self.large
+        if self.small_model and model == self.small_model:
+            return self.small
+        return self.large
+
+    def complete(self, request: ChatRequest) -> ChatResponse:
+        return self.provider_for(request.model).complete(request)
+
+    def complete_route(self, request: ChatRequest, *, route: Optional[str] = None) -> ChatResponse:
+        return self.provider_for(request.model, route=route).complete(request)
+
+    def close(self) -> None:
+        seen: set[int] = set()
+        for p in (self.small, self.large):
+            if id(p) in seen:
+                continue
+            seen.add(id(p))
+            close = getattr(p, "close", None)
+            if callable(close):
+                close()
+
+    def __enter__(self) -> "DualProvider":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _retry_kwargs(config) -> dict:
+    return {
+        "max_retries": getattr(config, "provider_max_retries", 3),
+        "retry_backoff_s": getattr(config, "provider_retry_backoff_s", 0.5),
+        "retry_max_s": getattr(config, "provider_retry_max_s", 8.0),
+    }
+
+
+def _build_single_provider(config, kind: str, *, base_override: str = "") -> LLMProvider:
+    if kind == "mock":
+        return MockProvider()
+    retry_kwargs = _retry_kwargs(config)
+    if kind in ("local", "ollama"):
+        base = (
+            base_override
+            or os.environ.get("AEGIS_LOCAL_BASE_URL")
+            or getattr(config, "local_base_url", "http://localhost:11434/v1")
+        )
+        return LocalLLMProvider(base_url=base, **retry_kwargs)
+    if kind in ("openai", "anthropic", "azure"):
+        base = (
+            base_override
+            or os.environ.get("AEGIS_BASE_URL")
+            or getattr(config, "provider_base_url", "")
+        )
+        if not base:
+            raise ValueError(
+                f"provider {kind!r} requires AEGIS_BASE_URL or config.provider_base_url"
+            )
+        key = os.environ.get("AEGIS_API_KEY", "")
+        return OpenAICompatibleProvider(
+            base_url=base, api_key=key,
+            pricing=getattr(config, "pricing", None) or None,
+            **retry_kwargs,
+        )
+    raise ValueError(
+        f"unknown provider {kind!r}: supported values are "
+        "'mock', 'local'/'ollama', 'openai', 'anthropic', 'azure'"
+    )
+
+
 def get_provider(config) -> LLMProvider:
     """Factory. Defaults to the offline MockProvider.
 
     provider = "mock"   -> deterministic offline (default)
              = "local" / "ollama" -> LocalLLMProvider (local model server, free)
              = "openai" / "anthropic" / "azure" -> OpenAICompatibleProvider (needs AEGIS_API_KEY)
+
+    When any dual-serving field is set (small_provider / large_provider /
+    small_base_url / large_base_url), returns a ``DualProvider`` wrapping the two
+    configured backends. Unset sides fall back to the single ``provider`` config.
     """
     kind = getattr(config, "provider", "mock")
-    if kind == "mock":
-        return MockProvider()
-    retry_kwargs = {
-        "max_retries": getattr(config, "provider_max_retries", 3),
-        "retry_backoff_s": getattr(config, "provider_retry_backoff_s", 0.5),
-        "retry_max_s": getattr(config, "provider_retry_max_s", 8.0),
-    }
-    if kind in ("local", "ollama"):
-        base = os.environ.get("AEGIS_LOCAL_BASE_URL") or getattr(config, "local_base_url", "http://localhost:11434/v1")
-        return LocalLLMProvider(base_url=base, **retry_kwargs)
-    if kind in ("openai", "anthropic", "azure"):
-        base = os.environ.get("AEGIS_BASE_URL") or getattr(config, "provider_base_url", "")
-        if not base:
-            raise ValueError(
-                f"provider {kind!r} requires AEGIS_BASE_URL or config.provider_base_url"
-            )
-        key = os.environ.get("AEGIS_API_KEY", "")
-        return OpenAICompatibleProvider(base_url=base, api_key=key, **retry_kwargs)
-    raise ValueError(
-        f"unknown provider {kind!r}: supported values are "
-        "'mock', 'local'/'ollama', 'openai', 'anthropic', 'azure'"
+    small_kind = getattr(config, "small_provider", "") or kind
+    large_kind = getattr(config, "large_provider", "") or kind
+    small_base = getattr(config, "small_base_url", "") or ""
+    large_base = getattr(config, "large_base_url", "") or ""
+    dual_requested = bool(
+        getattr(config, "small_provider", "")
+        or getattr(config, "large_provider", "")
+        or small_base or large_base
+    )
+    if not dual_requested:
+        return _build_single_provider(config, kind)
+    small = _build_single_provider(config, small_kind, base_override=small_base)
+    large = _build_single_provider(config, large_kind, base_override=large_base)
+    return DualProvider(
+        small=small, large=large,
+        small_model=getattr(config, "small_model", ""),
+        large_model=getattr(config, "large_model", ""),
     )

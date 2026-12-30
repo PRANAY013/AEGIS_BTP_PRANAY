@@ -221,6 +221,59 @@ def test_app_version_matches_package(tmp_path):
     assert app.version == aegis.__version__
 
 
+def test_health_endpoint_ok_without_generation(tmp_path):
+    c, gw = _client(tmp_path)
+    r = c.get("/health")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["status"] == "ok"
+    assert data["small_model"] == gw.config.small_model
+    assert data["large_model"] == gw.config.large_model
+    assert data["cognitive_budget_ms"] == 15.0
+    assert len(data["backends"]) == 1
+    assert data["backends"][0]["reachable"] is True  # mock offline backend
+    assert gw.metrics()["requests"] == 0  # health never calls generation
+
+
+def test_models_endpoint_lists_auto_small_large(tmp_path):
+    c, gw = _client(tmp_path)
+    r = c.get("/v1/models")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["object"] == "list"
+    ids = [d["id"] for d in data["data"]]
+    assert ids[0] == "aegis-auto"
+    assert gw.config.small_model in ids
+    assert gw.config.large_model in ids
+
+
+def test_models_endpoint_dedupes_when_small_equals_large(tmp_path):
+    c, gw = _client(tmp_path, provider=None)
+    gw.config.small_model = gw.config.large_model = "qwen/qwen3.8-27b"
+    r = c.get("/v1/models")
+    ids = [d["id"] for d in r.json()["data"]]
+    assert ids == ["aegis-auto", "qwen/qwen3.8-27b"]
+
+
+def test_chat_response_carries_cognitive_fields(tmp_path):
+    c, _ = _client(tmp_path)
+    r = c.post("/v1/chat/completions", json=_valid_body("cognitive please"))
+    assert r.status_code == 200
+    aegis_block = r.json()["aegis"]
+    assert aegis_block["cognitive_latency_ms"] >= 0.0
+    assert aegis_block["budget_exceeded"] is False
+    assert "embed_ms" in aegis_block["stage_latency_ms"]
+
+
+def test_metrics_include_cognitive_gauges(tmp_path):
+    c, _ = _client(tmp_path)
+    c.post("/v1/chat/completions", json=_valid_body("m2"))
+    text = c.get("/metrics").text
+    for name in ("aegis_cognitive_latency_p95_ms",
+                 "aegis_budget_exceeded_count", "aegis_budget_exceeded_rate"):
+        assert any(line.startswith(name + " ") for line in text.splitlines())
+
+
 # ---------------------------------------------------------------- admin/policies
 _POLICY = {
     "policy_id": "p1", "scope": "fingerprint:x",

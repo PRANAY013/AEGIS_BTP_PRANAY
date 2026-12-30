@@ -46,6 +46,48 @@ def test_replay_decision_layer_exact_and_semantic(tmp_path):
     assert r["per_request_aegis_cost"] == [1.0, 0.0, 1.0, 0.0]
 
 
+def test_replay_uses_measured_decision_overhead(tmp_path):
+    from aegis.schema import Decision
+
+    st = _store(tmp_path, "measured.sqlite")
+    st.add_trace(Trace(trace_id="t1", session_id="s", agent_id="a"))
+    st.add_span(_llm_span("t1", "A", "k1", [1.0, 0.0], ts=1.0))  # miss
+    st.add_span(_llm_span("t1", "B", "k1", [1.0, 0.0], ts=2.0))  # exact hit
+    st.add_span(_llm_span("t1", "C", "k2", [0.0, 1.0], ts=3.0))  # miss
+    st.add_span(_llm_span("t1", "D", "k3", [1.0, 0.0], ts=4.0))  # semantic hit
+    for sid, cog in (("A", 2.0), ("B", 3.0), ("C", 4.0), ("D", 5.0)):
+        st.add_decision(Decision(span_id=sid, trace_id="t1",
+                                 cognitive_latency_ms=cog))
+
+    r = replay_decision_layer(st, AegisConfig())
+    assert r["per_request_overhead_ms"] == [2.0, 3.0, 4.0, 5.0]
+    assert r["overhead_source_counts"]["measured_decision"] == 4
+    assert r["overhead_mean_ms"] == 3.5
+    # hit latency is the measured overhead; miss pays base + measured overhead
+    assert r["per_request_aegis_latency"] == [800.0 + 2.0, 3.0, 800.0 + 4.0, 5.0]
+    assert r["break_even_hit_rate"] == 3.5 / 800.0
+
+
+def test_replay_fallback_median_then_timed_embed(tmp_path):
+    from aegis.schema import Decision
+
+    st = _store(tmp_path, "fallback.sqlite")
+    st.add_trace(Trace(trace_id="t1", session_id="s", agent_id="a"))
+    st.add_span(_llm_span("t1", "A", "k1", [1.0, 0.0], ts=1.0))
+    st.add_span(_llm_span("t1", "B", "k1", [1.0, 0.0], ts=2.0))
+    st.add_decision(Decision(span_id="A", trace_id="t1", cognitive_latency_ms=6.0))
+    r = replay_decision_layer(st, AegisConfig())
+    assert r["per_request_overhead_ms"] == [6.0, 6.0]  # B uses median fallback
+    assert r["overhead_source_counts"]["fallback_median"] == 1
+
+    st2 = _store(tmp_path, "fallback2.sqlite")
+    st2.add_trace(Trace(trace_id="t1", session_id="s", agent_id="a"))
+    st2.add_span(_llm_span("t1", "A", "k1", [1.0, 0.0], ts=1.0))
+    r2 = replay_decision_layer(st2, AegisConfig())
+    assert r2["overhead_source_counts"]["fallback_timed_embed"] == 1
+    assert r2["per_request_overhead_ms"][0] >= 0.0
+
+
 def test_replay_empty_store(tmp_path):
     st = _store(tmp_path, "empty.sqlite")
     r = replay_decision_layer(st, AegisConfig())

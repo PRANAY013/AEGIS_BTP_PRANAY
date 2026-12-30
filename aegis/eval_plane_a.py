@@ -9,6 +9,7 @@ trajectory diff (provider outputs are not byte-reproducible, DESIGN.md §11.8).
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import numpy as np
@@ -23,9 +24,11 @@ from .schema import (
     OUTCOME_FAIL,
 )
 
-# Fixed, honest estimate of the local embedding-lookup overhead added on a HIT.
-# A hit still pays for one embed + one ANN query even though it skips generation.
-HIT_OVERHEAD_MS = 5.0
+# Control-plane overhead is MEASURED, not assumed (DESIGN.md §6.1): replay uses
+# each span's recorded ``Decision.cognitive_latency_ms`` from the gateway run.
+# Legacy/hand-built spans without a decision fall back to the median measured
+# overhead in the same store, or (when no decision exists at all) a locally
+# timed embed of that span's text. There is deliberately no fixed constant.
 
 
 def _span_text(span) -> str:
@@ -53,15 +56,52 @@ def replay_decision_layer(baseline_store, config) -> dict:
 
     For each request: an exact_key already seen is an exact hit; otherwise a
     prior request within `config.similarity_threshold` cosine is a semantic hit.
-    Hits serve at 0 cost and a fixed embedding-overhead latency; misses fall
-    through to the recorded cost/latency and seed both caches. Per-request cost
-    arrays are returned so downstream stats can run a PAIRED bootstrap.
+    Hits serve at 0 cost; overhead latency is the span's MEASURED gateway
+    ``Decision.cognitive_latency_ms`` (see module note). Misses fall through to
+    the recorded cost/latency plus that overhead and seed both caches.
+    Per-request cost arrays are returned so downstream stats can run a PAIRED
+    bootstrap.
     """
     from .cache import HeuristicVerifier  # verifier-gate semantic hits (honest, matches the gateway)
 
     embedder = get_embedder(config)
     threshold = float(getattr(config, "similarity_threshold", 0.83))
     verifier = HeuristicVerifier()
+
+    # Measured overheads recorded by the gateway for these exact spans.
+    measured_overhead: dict[str, float] = {}
+    try:
+        decisions = baseline_store.all_decisions()
+    except Exception:
+        decisions = []
+    for dec in decisions or []:
+        cog = float(getattr(dec, "cognitive_latency_ms", 0.0) or 0.0)
+        if cog > 0:
+            measured_overhead[str(dec.span_id)] = cog
+    measured_values = sorted(measured_overhead.values())
+    median_measured = (
+        float(np.median(measured_values)) if measured_values else None
+    )
+    overhead_source_counts = {"measured_decision": 0, "fallback_median": 0,
+                              "fallback_timed_embed": 0}
+    per_overhead: list[float] = []
+
+    def _overhead_for(span) -> float:
+        cog = measured_overhead.get(str(span.span_id))
+        if cog is not None:
+            overhead_source_counts["measured_decision"] += 1
+            per_overhead.append(cog)
+            return cog
+        if median_measured is not None:
+            overhead_source_counts["fallback_median"] += 1
+            per_overhead.append(median_measured)
+            return median_measured
+        t = time.perf_counter()
+        embedder.embed(_span_text(span))
+        timed = (time.perf_counter() - t) * 1000.0
+        overhead_source_counts["fallback_timed_embed"] += 1
+        per_overhead.append(timed)
+        return timed
 
     exact_seen: set[str] = set()
     sem_ids: list[str] = []
@@ -96,12 +136,13 @@ def replay_decision_layer(baseline_store, config) -> dict:
         per_base_lat.append(base_latency)
         base_lat += base_latency
 
+        overhead = _overhead_for(span)
         ekey = span.exact_key
         if ekey is not None and ekey in exact_seen:
             exact_hits += 1
             per_aegis_cost.append(0.0)
-            per_aegis_lat.append(HIT_OVERHEAD_MS)
-            aegis_lat += HIT_OVERHEAD_MS
+            per_aegis_lat.append(overhead)
+            aegis_lat += overhead
             continue
 
         v = _vec(span)
@@ -119,14 +160,15 @@ def replay_decision_layer(baseline_store, config) -> dict:
         if is_sem_hit:
             sem_hits += 1
             per_aegis_cost.append(0.0)
-            per_aegis_lat.append(HIT_OVERHEAD_MS)
-            aegis_lat += HIT_OVERHEAD_MS
+            per_aegis_lat.append(overhead)
+            aegis_lat += overhead
         else:
-            # A MISS pays the embedding/ANN overhead ON TOP OF full generation
-            # latency -- so AEGIS can be a net latency regression at low hit-rates.
+            # A MISS pays the measured control-plane overhead ON TOP OF full
+            # generation latency -- so AEGIS can be a net latency regression
+            # at low hit-rates.
             per_aegis_cost.append(base_cost)
-            per_aegis_lat.append(base_latency + HIT_OVERHEAD_MS)
-            aegis_lat += base_latency + HIT_OVERHEAD_MS
+            per_aegis_lat.append(base_latency + overhead)
+            aegis_lat += base_latency + overhead
 
         # A miss (or first sight) seeds both caches for later requests.
         if ekey is not None:
@@ -142,8 +184,10 @@ def replay_decision_layer(baseline_store, config) -> dict:
     cost_saved_pct = (100.0 * cost_saved / baseline_cost) if baseline_cost > 0 else 0.0
     hit_rate = ((exact_hits + sem_hits) / n) if n else 0.0
     mean_base_lat = float(np.mean(per_base_lat)) if per_base_lat else 0.0
-    # AEGIS is a net latency win only above this hit-rate (overhead / avg gen latency).
-    break_even_hit_rate = (HIT_OVERHEAD_MS / mean_base_lat) if mean_base_lat > 0 else 0.0
+    mean_overhead = float(np.mean(per_overhead)) if per_overhead else 0.0
+    # AEGIS is a net latency win only above this hit-rate (mean measured
+    # overhead / avg gen latency).
+    break_even_hit_rate = (mean_overhead / mean_base_lat) if mean_base_lat > 0 else 0.0
     return {
         "n": n,
         "exact_hit_rate": (exact_hits / n) if n else 0.0,
@@ -158,6 +202,11 @@ def replay_decision_layer(baseline_store, config) -> dict:
         "latency_p95_aegis_ms": float(np.percentile(per_aegis_lat, 95)) if per_aegis_lat else 0.0,
         "break_even_hit_rate": break_even_hit_rate,
         "is_latency_win": hit_rate > break_even_hit_rate,
+        "overhead_mean_ms": mean_overhead,
+        "overhead_p50_ms": float(np.percentile(per_overhead, 50)) if per_overhead else 0.0,
+        "overhead_p95_ms": float(np.percentile(per_overhead, 95)) if per_overhead else 0.0,
+        "overhead_source_counts": overhead_source_counts,
+        "per_request_overhead_ms": per_overhead,
         "per_request_baseline_latency": per_base_lat,
         "per_request_aegis_latency": per_aegis_lat,
         "baseline_latency_total": base_lat,

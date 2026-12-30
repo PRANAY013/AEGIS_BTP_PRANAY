@@ -143,6 +143,47 @@ def test_invalid_model_preset_fails_loud(monkeypatch):
         AegisConfig.load("")
 
 
+def test_dual_serving_defaults_empty():
+    cfg = AegisConfig()
+    assert cfg.small_provider == "" and cfg.large_provider == ""
+    assert cfg.small_base_url == "" and cfg.large_base_url == ""
+    assert cfg.pricing == {}
+    assert cfg.cognitive_budget_ms == 15.0
+
+
+def test_dual_serving_env_overlay(monkeypatch):
+    monkeypatch.setenv("AEGIS_SMALL_PROVIDER", "local")
+    monkeypatch.setenv("AEGIS_LARGE_PROVIDER", "openai")
+    monkeypatch.setenv("AEGIS_SMALL_BASE_URL", "http://localhost:8001/v1")
+    monkeypatch.setenv("AEGIS_LARGE_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("AEGIS_COGNITIVE_BUDGET_MS", "7.5")
+    cfg = AegisConfig.load("")
+    assert cfg.small_provider == "local"
+    assert cfg.large_provider == "openai"
+    assert cfg.small_base_url == "http://localhost:8001/v1"
+    assert cfg.large_base_url == "https://api.example.com/v1"
+    assert cfg.cognitive_budget_ms == 7.5
+
+
+def test_pricing_table_array_and_dict_forms(tmp_path):
+    path = _write(tmp_path, """
+[pricing]
+"model/a" = [0.001, 0.002]
+"model/b" = { input = 0.003, output = 0.004 }
+""")
+    cfg = AegisConfig.load(path)
+    assert cfg.pricing == {"model/a": (0.001, 0.002), "model/b": (0.003, 0.004)}
+
+
+def test_pricing_table_invalid_entry_fails_loud(tmp_path):
+    path = _write(tmp_path, """
+[pricing]
+"model/a" = "free"
+""")
+    with pytest.raises(ValueError, match="invalid \\[pricing\\]"):
+        AegisConfig.load(path)
+
+
 def test_qwen_pricing_present():
     from aegis.providers import PRICING
     assert "qwen/qwen3.8-27b" in PRICING

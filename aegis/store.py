@@ -32,12 +32,21 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE TABLE IF NOT EXISTS decisions (
     span_id TEXT PRIMARY KEY, trace_id TEXT, cache_result TEXT, similarity REAL,
     verifier_pass INTEGER, route_chosen TEXT, policy_applied TEXT, shadow INTEGER,
-    fail_open INTEGER
+    fail_open INTEGER, cognitive_latency_ms REAL, budget_exceeded INTEGER,
+    stage_latency_ms TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id);
 CREATE INDEX IF NOT EXISTS idx_edges_trace ON edges(trace_id);
 CREATE INDEX IF NOT EXISTS idx_spans_exact ON spans(exact_key);
 """
+
+
+# Columns added after the original v1 decisions schema (additive migration).
+_DECISION_ADDED_COLUMNS = {
+    "cognitive_latency_ms": "REAL",
+    "budget_exceeded": "INTEGER",
+    "stage_latency_ms": "TEXT",
+}
 
 
 def _dumps(x) -> Optional[str]:
@@ -56,7 +65,19 @@ class TraceStore:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_CREATE)
+            self._migrate_decisions()
             self._conn.commit()
+
+    def _migrate_decisions(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()
+        }
+        for name, decl in _DECISION_ADDED_COLUMNS.items():
+            if name not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE decisions ADD COLUMN {name} {decl}"
+                )
 
     # --- writes ---
     def add_trace(self, t: Trace) -> None:
@@ -95,10 +116,17 @@ class TraceStore:
     def add_decision(self, d: Decision) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?,?,?,?,?)",
+                """INSERT OR REPLACE INTO decisions
+                   (span_id, trace_id, cache_result, similarity, verifier_pass,
+                    route_chosen, policy_applied, shadow, fail_open,
+                    cognitive_latency_ms, budget_exceeded, stage_latency_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (d.span_id, d.trace_id, d.cache_result, d.similarity,
                  None if d.verifier_pass is None else int(d.verifier_pass),
-                 d.route_chosen, d.policy_applied, int(d.shadow), int(d.fail_open)),
+                 d.route_chosen, d.policy_applied, int(d.shadow), int(d.fail_open),
+                 float(getattr(d, "cognitive_latency_ms", 0.0) or 0.0),
+                 int(bool(getattr(d, "budget_exceeded", False))),
+                 _dumps(getattr(d, "stage_latency_ms", {}) or {})),
             )
             self._conn.commit()
 
@@ -154,12 +182,19 @@ class TraceStore:
             r = self._conn.execute("SELECT * FROM decisions WHERE span_id=?", (span_id,)).fetchone()
         if not r:
             return None
+        keys = set(r.keys())
         vp = r["verifier_pass"]
         return Decision(
             span_id=r["span_id"], trace_id=r["trace_id"], cache_result=r["cache_result"],
             similarity=r["similarity"], verifier_pass=None if vp is None else bool(vp),
             route_chosen=r["route_chosen"], policy_applied=r["policy_applied"],
             shadow=bool(r["shadow"]), fail_open=bool(r["fail_open"]),
+            cognitive_latency_ms=float(r["cognitive_latency_ms"] or 0.0)
+            if "cognitive_latency_ms" in keys else 0.0,
+            budget_exceeded=bool(r["budget_exceeded"])
+            if "budget_exceeded" in keys else False,
+            stage_latency_ms=(_loads(r["stage_latency_ms"]) or {})
+            if "stage_latency_ms" in keys else {},
         )
 
     def all_trace_ids(self) -> list[str]:

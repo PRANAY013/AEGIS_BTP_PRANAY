@@ -225,17 +225,22 @@ class SemanticCache:
         }
 
     def lookup(self, semantic_text: str, embedding: np.ndarray,
-               scope: Optional[str] = None, tools: Optional[list] = None):
+               scope: Optional[str] = None, tools: Optional[list] = None,
+               timings: Optional[dict] = None):
         """Return (hit, resp, similarity, matched_query, verifier_pass).
 
         Only entries with the identical isolation ``scope`` are candidates, so
         tenancy/agent/toolset/model/decoding parameters can never cross-hit.
         The verifier additionally checks the canonical tool-schema fingerprint.
+        If ``timings`` is given, accumulates ``ann_ms`` and ``verify_ms`` stages.
         """
         total = len(self._entries)
         if total == 0:
             return (False, None, 0.0, None, None)
+        t_ann = time.perf_counter()
         candidates = self.index.query(np.asarray(embedding, dtype=np.float32), k=total)
+        if timings is not None:
+            timings["ann_ms"] = timings.get("ann_ms", 0.0) + (time.perf_counter() - t_ann) * 1000.0
         for entry_id, sim in candidates:
             entry = self._entries.get(entry_id)
             if entry is None:
@@ -247,6 +252,7 @@ class SemanticCache:
             matched_query = entry["query"]
             if sim < self.threshold:
                 return (False, None, float(sim), matched_query, None)
+            t_ver = time.perf_counter()
             try:
                 ok = self.verifier.verify(
                     semantic_text, matched_query,
@@ -255,6 +261,11 @@ class SemanticCache:
             except TypeError:
                 # Custom/legacy verifier that only accepts two positional args.
                 ok = self.verifier.verify(semantic_text, matched_query)
+            finally:
+                if timings is not None:
+                    timings["verify_ms"] = (
+                        timings.get("verify_ms", 0.0) + (time.perf_counter() - t_ver) * 1000.0
+                    )
             if not ok:
                 return (False, None, float(sim), matched_query, False)
             return (True, entry["resp"], float(sim), matched_query, True)

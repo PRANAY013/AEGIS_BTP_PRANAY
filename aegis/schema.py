@@ -138,3 +138,7 @@ class Decision:
     policy_applied: Optional[str] = None
     shadow: bool = True
     fail_open: bool = False
+    # Measured control-plane overhead (ms) and per-stage breakdown (DESIGN.md §6.1).
+    cognitive_latency_ms: float = 0.0
+    budget_exceeded: bool = False
+    stage_latency_ms: dict = field(default_factory=dict)

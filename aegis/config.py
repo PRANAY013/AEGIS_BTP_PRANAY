@@ -60,6 +60,11 @@ def apply_model_preset(config, preset: str | None):
 # env var -> config field name (docker-compose et al. overlay these at runtime)
 _ENV_OVERLAY = {
     "AEGIS_PROVIDER": "provider",
+    "AEGIS_SMALL_PROVIDER": "small_provider",
+    "AEGIS_LARGE_PROVIDER": "large_provider",
+    "AEGIS_SMALL_BASE_URL": "small_base_url",
+    "AEGIS_LARGE_BASE_URL": "large_base_url",
+    "AEGIS_COGNITIVE_BUDGET_MS": "cognitive_budget_ms",
     "AEGIS_MODEL_PRESET": "model_preset",
     "AEGIS_CACHE_STORE": "cache_store",
     "AEGIS_REDIS_URL": "redis_url",
@@ -125,6 +130,38 @@ def _coerce(name: str, value: Any, typ: type) -> Any:
         raise ValueError(f"invalid config field '{name}': {e}")
 
 
+def _parse_pricing(raw: dict) -> dict[str, tuple[float, float]]:
+    """Normalize a TOML [pricing] table to ``model -> (in_per_1k, out_per_1k)``.
+
+    Accepted value forms:
+      ``"model/name" = [0.0008, 0.004]``
+      ``"model/name" = { input = 0.0008, output = 0.004 }``
+    Rates are USD per 1k tokens, matching ``providers.PRICING``.
+    """
+    out: dict[str, tuple[float, float]] = {}
+    for model, rates in raw.items():
+        if isinstance(rates, dict):
+            pin = rates.get("input", rates.get("in"))
+            pout = rates.get("output", rates.get("out"))
+        elif isinstance(rates, (list, tuple)) and len(rates) == 2:
+            pin, pout = rates
+        else:
+            raise ValueError(
+                f"invalid [pricing] entry for {model!r}: expected [input, output] "
+                "or {input=..., output=...}"
+            )
+        if pin is None or pout is None:
+            raise ValueError(
+                f"invalid [pricing] entry for {model!r}: expected [input, output] "
+                "or {input=..., output=...}"
+            )
+        try:
+            out[str(model)] = (float(pin), float(pout))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"invalid [pricing] entry for {model!r}: {e}")
+    return out
+
+
 @dataclass
 class AegisConfig:
     # --- storage ---
@@ -146,10 +183,19 @@ class AegisConfig:
     cache_max_entries: int = 10000
     allow_insecure_local_admin: bool = False  # explicit dev opt-in for /admin writes
 
-    # --- models / provider ---
+    # --- models / provider (single backend; dual overrides are optional) ---
     provider: str = "mock"          # "mock" (offline) | "local"/"ollama" | "openai"/"anthropic"/"azure"
     provider_base_url: str = ""     # for hosted OpenAI-compatible endpoints
     local_base_url: str = "http://localhost:11434/v1"  # local LLM server (Ollama/LM Studio/llama.cpp/vLLM)
+    # dual serving: leave empty to fall back to `provider` / its base URL.
+    # e.g. small_provider="local", large_provider="openai" (hybrid cascade).
+    small_provider: str = ""
+    large_provider: str = ""
+    small_base_url: str = ""
+    large_base_url: str = ""
+    # nested [pricing] table: model -> (input_per_1k, output_per_1k). Overrides
+    # the built-in PRICING table for hosted OpenAI-compatible providers.
+    pricing: dict = field(default_factory=dict)
     small_model: str = "mock-small"
     large_model: str = "mock-large"
     model_preset: str = ""          # "" | "gpt-oss" | "qwen" (see MODEL_PRESETS)
@@ -158,6 +204,9 @@ class AegisConfig:
     provider_max_retries: int = 3
     provider_retry_backoff_s: float = 0.5
     provider_retry_max_s: float = 8.0
+
+    # --- cognitive control-plane budget (DESIGN.md §6.1) ---
+    cognitive_budget_ms: float = 15.0
 
     # --- router ---
     router: str = "heuristic"       # "heuristic" (default) | "judge_gated" | "learned"(stretch)
@@ -194,13 +243,20 @@ class AegisConfig:
                 data = {}
             except tomllib.TOMLDecodeError as e:
                 raise ValueError(f"invalid TOML {path}: {e}")
-        # flatten one level of [section] tables into the flat dataclass
+        # flatten one level of [section] tables into the flat dataclass, except
+        # the nested [pricing] table which stays a model -> rate mapping.
         flat: dict[str, Any] = {}
+        pricing_raw = None
         for k, v in data.items():
+            if k == "pricing" and isinstance(v, dict):
+                pricing_raw = v
+                continue
             if isinstance(v, dict):
                 flat.update(v)
             else:
                 flat[k] = v
+        if pricing_raw is not None:
+            flat["pricing"] = _parse_pricing(pricing_raw)
         shell_env_fields = {
             field_name for env_key, field_name in _ENV_OVERLAY.items()
             if env_key in shell_env
