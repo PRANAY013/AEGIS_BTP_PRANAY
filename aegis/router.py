@@ -30,6 +30,13 @@ _CUE_WORDS = (
 _WORD_RE = re.compile(r"[a-z0-9']+")
 
 
+class LargeOnlyRouter:
+    """Baseline router: always the large model (a true no-optimization baseline)."""
+
+    def route(self, request):
+        return ROUTE_LARGE, 1.0
+
+
 class HeuristicRouter:
     """Route by a hardness score in [0, 1]; confidence reflects the margin."""
 

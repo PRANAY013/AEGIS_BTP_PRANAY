@@ -27,13 +27,15 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .ann import get_index
 from .cache import ExactCache, HeuristicVerifier, SemanticCache
-from .embeddings import get_embedder
+from .embeddings import get_embedder, get_index
 from .normalize import (
     cache_scope, exact_key, request_fingerprint, semantic_text, toolset_fingerprint,
 )
-from .policy import PolicyEngine
+from .policy import (
+    PROBATION, STANDARD, AgentTier, PolicyEngine,
+    agent_tier_for_store, evaluate_agent_tier,
+)
 from .predictor import TrajectoryPredictor
 from .experience import MAX_LESSON_TOKENS, ExperienceStore
 from .providers import (
@@ -42,10 +44,6 @@ from .providers import (
     ProviderError,
     content_to_text,
     get_provider,
-)
-from .reputation import (
-    PROBATION, STANDARD, AgentTier,
-    agent_tier_for_store, evaluate_agent_tier,
 )
 from .router import get_router
 from .schema import (
@@ -107,6 +105,34 @@ def _hit_copy(resp: ChatResponse, overhead_ms: float) -> ChatResponse:
         raw_message=dict(resp.raw_message),
         origin_route=resp.origin_route,
     )
+
+
+def _enriched_call(req, messages, lesson_ids, texts, namespace, agent_id):
+    """Build (call_messages, exact_key, scope) for a GER-enforced request.
+
+    The lesson block is appended as a system message and the cache identity
+    is computed over the ENRICHED request, so different lesson sets isolate
+    to different keys while the recorded span fingerprint stays
+    pre-enrichment.
+    """
+    lines: list[str] = []
+    used_tokens = 0
+    for lid, txt in zip(lesson_ids, texts):
+        if txt.startswith("[AEGIS_EXPERIENCE]"):
+            line = txt.replace("[AEGIS_EXPERIENCE]",
+                                 f"[AEGIS_EXPERIENCE] id={lid}", 1)
+        else:
+            line = f"[AEGIS_EXPERIENCE] id={lid} {txt}"
+        n_tok = len(line.split())
+        if lines and used_tokens + n_tok > MAX_LESSON_TOKENS:
+            break
+        lines.append(line)
+        used_tokens += n_tok
+    call_messages = list(messages) + [{"role": "system", "content": "\n".join(lines)}]
+    enriched_req = dataclasses.replace(req, messages=call_messages)
+    return (call_messages,
+            exact_key(enriched_req, namespace=namespace, agent_id=agent_id),
+            cache_scope(enriched_req, namespace=namespace, agent_id=agent_id))
 
 
 def _provider_error(exc: BaseException) -> ProviderError:
@@ -306,9 +332,47 @@ class Gateway:
         atp_conformal_set: Optional[list] = None
         cognitive_ms = self._elapsed_ms(t0)
 
+        # 2b) GER-enforced mode: query lessons BEFORE cache lookup so the
+        # lookup key is the enriched key the response will be stored under.
+        # (Previously lookup used the pre-enrichment key while storing under
+        # the enriched key, so enforced mode could never hit.) Shadow mode
+        # (default) is unchanged: keys stay pre-enrichment, GER runs on miss.
+        lookup_ekey, lookup_scope = ekey, scope
+        ger_precomputed = False
+        prefix_spans = None
+        if (getattr(self.config, "ger_enforce", False)
+                and self.experience is not None and not punished
+                and mode in ("exact", "semantic")
+                and self._elapsed_ms(t0) <= budget_ms):
+            prefix_spans = (
+                self.store.spans_for(trace_id) if hasattr(self.store, "spans_for") else []
+            )
+            t_ger = time.perf_counter()
+            lessons = self.experience.query(
+                prefix_spans, stext,
+                namespace=getattr(self.config, "namespace", "default"),
+                toolset_fingerprint=toolset_fingerprint(tools),
+                schema_version=SCHEMA_VERSION,
+                t=time.time(), source_task_id=trace_id,
+            )
+            ger_lesson_ids = [l.lesson_id for l in lessons]
+            ger_lesson_texts = self.experience.compile_lessons(lessons)
+            stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
+            ger_precomputed = True
+            if ger_lesson_texts:
+                _, lookup_ekey, lookup_scope = _enriched_call(
+                    req, messages, ger_lesson_ids, ger_lesson_texts,
+                    namespace, agent_id,
+                )
+
         # 3) exact cache (always safe) — consulted for exact/semantic modes.
         if mode in ("exact", "semantic"):
-            hit_resp = self.exact_cache.get(ekey)
+            hit_resp = self.exact_cache.get(lookup_ekey)
+            if punished and hit_resp is not None \
+                    and (hit_resp.origin_route or ROUTE_LARGE) == ROUTE_SMALL:
+                # Quarantine: a probation agent never serves a small-model
+                # answer from cache; only large-origin exact hits are safe.
+                hit_resp = None
             if hit_resp is not None:
                 cognitive_ms = self._elapsed_ms(t0)
                 served = _hit_copy(hit_resp, cognitive_ms)
@@ -324,7 +388,7 @@ class Gateway:
                     budget_exceeded = True
                 else:
                     hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(
-                        stext, embedding, scope=scope, tools=tools, timings=stages
+                        stext, embedding, scope=lookup_scope, tools=tools, timings=stages
                     )
                     similarity = sim
                     if hit:
@@ -344,10 +408,12 @@ class Gateway:
         if served is None:
             if self._elapsed_ms(t0) > budget_ms:
                 budget_exceeded = True
-            # ATP uses ONLY the causal prefix already stored for this trace.
-            prefix_spans = (
-                self.store.spans_for(trace_id) if hasattr(self.store, "spans_for") else []
-            )
+            # ATP uses ONLY the causal prefix already stored for this trace
+            # (already fetched above when GER-enforce pre-lookup ran).
+            if prefix_spans is None:
+                prefix_spans = (
+                    self.store.spans_for(trace_id) if hasattr(self.store, "spans_for") else []
+                )
             router_decide = getattr(self.router, "decide", None)
             if punished:
                 # Quarantined agent: no down-routing and no ATP/GER benefits.
@@ -383,7 +449,11 @@ class Gateway:
             # runs on misses (never mutating cache-hit paths) and is gated by
             # calibrated ATP failure risk when available.
             ger_wanted = bool(self.experience is not None and not punished)
-            if (ger_wanted and atp_prediction is not None
+            if ger_precomputed:
+                # Enforced-mode lessons already queried pre-lookup (they
+                # define the cache key); never re-decide them here.
+                ger_wanted = False
+            elif (ger_wanted and atp_prediction is not None
                     and getattr(atp_prediction, "calibrated", False)
                     and 1 not in atp_prediction.conformal_set_fail):
                 ger_wanted = False
@@ -407,26 +477,10 @@ class Gateway:
             call_ekey, call_scope = ekey, scope
             if (getattr(self.config, "ger_enforce", False)
                     and ger_lesson_texts and not punished):
-                lines: list[str] = []
-                used_tokens = 0
-                for lid, txt in zip(ger_lesson_ids, ger_lesson_texts):
-                    if txt.startswith("[AEGIS_EXPERIENCE]"):
-                        line = txt.replace(
-                            "[AEGIS_EXPERIENCE]",
-                            f"[AEGIS_EXPERIENCE] id={lid}", 1,
-                        )
-                    else:
-                        line = f"[AEGIS_EXPERIENCE] id={lid} {txt}"
-                    n_tok = len(line.split())
-                    if lines and used_tokens + n_tok > MAX_LESSON_TOKENS:
-                        break
-                    lines.append(line)
-                    used_tokens += n_tok
-                block = "\n".join(lines)
-                call_messages = list(messages) + [{"role": "system", "content": block}]
-                enriched_req = dataclasses.replace(req, messages=call_messages)
-                call_ekey = exact_key(enriched_req, namespace=namespace, agent_id=agent_id)
-                call_scope = cache_scope(enriched_req, namespace=namespace, agent_id=agent_id)
+                call_messages, call_ekey, call_scope = _enriched_call(
+                    req, messages, ger_lesson_ids, ger_lesson_texts,
+                    namespace, agent_id,
+                )
 
             call_model = self.config.small_model if route == ROUTE_SMALL else self.config.large_model
             call_req = ChatRequest(
@@ -449,9 +503,20 @@ class Gateway:
             cache_result = CACHE_MISS
             # Populate caches with the ORIGINAL response (real cost preserved for
             # future savings accounting), stored under the request-scoped,
-            # agent/namespace/toolset/param-isolated key + scope.
-            self.exact_cache.put(call_ekey, resp)
-            self.semantic_cache.put(stext, embedding, resp, scope=call_scope, tools=tools)
+            # agent/namespace/toolset/param-isolated key + scope. Mode "off"
+            # means off entirely: no population, so a later mode switch cannot
+            # serve entries created while caching was disabled.
+            if mode in ("exact", "semantic"):
+                # Best-effort: a cache-store failure must never fail the
+                # request (the provider already answered and was billed).
+                try:
+                    self.exact_cache.put(call_ekey, resp)
+                except Exception:
+                    logger.warning("exact cache put failed; serving uncached", exc_info=True)
+                try:
+                    self.semantic_cache.put(stext, embedding, resp, scope=call_scope, tools=tools)
+                except Exception:
+                    logger.warning("semantic cache put failed; serving uncached", exc_info=True)
             self._metrics["misses"] += 1
             self._metrics["small_routes" if route == ROUTE_SMALL else "large_routes"] += 1
 
@@ -459,21 +524,30 @@ class Gateway:
             budget_exceeded = True
         stages["total_ms"] = float(cognitive_ms)
 
-        # 6) persist span + decision.
-        span_id = self._record(
-            trace_id=trace_id, parent_id=parent_id, served=served, req=req,
-            ekey=ekey, fp=fp, embedding=embedding, messages=messages,
-            cache_result=cache_result, similarity=similarity,
-            verifier_pass=verifier_pass, route=route, policy_applied=policy_applied,
-            shadow=shadow, fail_open=False,
-            cognitive_latency_ms=float(cognitive_ms),
-            budget_exceeded=bool(budget_exceeded),
-            stage_latency_ms=dict(stages),
-            atp_risk_score=atp_risk_score,
-            atp_small_prob=atp_small_prob,
-            atp_conformal_set=atp_conformal_set,
-            ger_lesson_ids=ger_lesson_ids,
-        )
+        # 6) persist span + decision. Best-effort AFTER the provider call:
+        # a recording failure must never re-enter fail-open (that would call
+        # and bill the provider a second time for one request).
+        span_id = new_id("sp_")
+        try:
+            span_id = self._record(
+                span_id=span_id,
+                trace_id=trace_id, parent_id=parent_id, served=served, req=req,
+                ekey=ekey, fp=fp, embedding=embedding, messages=messages,
+                cache_result=cache_result, similarity=similarity,
+                verifier_pass=verifier_pass, route=route, policy_applied=policy_applied,
+                shadow=shadow, fail_open=False,
+                cognitive_latency_ms=float(cognitive_ms),
+                budget_exceeded=bool(budget_exceeded),
+                stage_latency_ms=dict(stages),
+                atp_risk_score=atp_risk_score,
+                atp_small_prob=atp_small_prob,
+                atp_conformal_set=atp_conformal_set,
+                ger_lesson_ids=ger_lesson_ids,
+            )
+        except Exception:
+            logger.warning("span recording failed after provider call; "
+                           "serving response unrecorded (span_id=%s)", span_id,
+                           exc_info=True)
         return ChatResult(
             response=served, span_id=span_id, cache_result=cache_result,
             route_chosen=route, similarity=similarity, verifier_pass=verifier_pass,
@@ -521,13 +595,20 @@ class Gateway:
                 tier = agent_tier_for_store(self.store, agent_id).tier
         except Exception:
             tier = STANDARD
-        span_id = self._record(
-            trace_id=trace_id, parent_id=parent_id, served=served, req=req,
-            ekey=ekey, fp=fp, embedding=emb, messages=messages,
-            cache_result=CACHE_MISS, similarity=0.0, verifier_pass=None,
-            route=ROUTE_LARGE, policy_applied=None, shadow=not self.policy_engine.enforce,
-            fail_open=True,
-        )
+        span_id = new_id("sp_")
+        try:
+            span_id = self._record(
+                span_id=span_id,
+                trace_id=trace_id, parent_id=parent_id, served=served, req=req,
+                ekey=ekey, fp=fp, embedding=emb, messages=messages,
+                cache_result=CACHE_MISS, similarity=0.0, verifier_pass=None,
+                route=ROUTE_LARGE, policy_applied=None,
+                shadow=not self.policy_engine.enforce, fail_open=True,
+            )
+        except Exception:
+            logger.warning("fail-open span recording failed; serving "
+                           "response unrecorded (span_id=%s)", span_id,
+                           exc_info=True)
         return ChatResult(
             response=served, span_id=span_id, cache_result=CACHE_MISS,
             route_chosen=ROUTE_LARGE, similarity=0.0, verifier_pass=None,
@@ -543,11 +624,12 @@ class Gateway:
                 atp_risk_score: Optional[float] = None,
                 atp_small_prob: Optional[float] = None,
                 atp_conformal_set: Optional[list] = None,
-                ger_lesson_ids: Optional[list] = None) -> str:
+                ger_lesson_ids: Optional[list] = None,
+                span_id: Optional[str] = None) -> str:
         self._cognitive_samples.append(float(cognitive_latency_ms or 0.0))
         if budget_exceeded:
             self._metrics["budget_exceeded_count"] += 1
-        span_id = new_id("sp_")
+        span_id = span_id or new_id("sp_")
         emb_list = None
         if embedding is not None:
             emb_list = embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)

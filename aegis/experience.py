@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import defaultdict
 import os
 import re
 import time
@@ -50,7 +51,12 @@ _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _LABEL_RE = re.compile(r"^(?:tool|llm|plan):[A-Za-z0-9_.:-]{1,64}$")
 _SECRET_RE = re.compile(
     r"(?i)(?:sk-[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|bearer\s+\S+"
-    r"|(?:api[_-]?key|token|password|secret)\s*[:=]\s*\S+)"
+    r"|(?:api[_-]?key|token|password|secret)\s*[:=]\s*\S+"
+    r"|AKIA[0-9A-Z]{16}"                      # AWS access key id
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"            # GitHub token shapes
+    r"|github_pat_\S+"
+    r"|xox[baprs]-\S+"                        # Slack tokens
+    r"|[0-9a-f]{32,})"                        # long hex blobs (keys/hashes)
 )
 _SECURITY_FLAGS = frozenset({"hallucinated_tool", "injection", "secret_exposure"})
 MAX_LESSON_TOKENS = 96
@@ -59,11 +65,6 @@ MAX_LESSON_TOKENS = 96
 def redact(text: str) -> str:
     """Best-effort secret/PII redaction before any persistence."""
     return _SECRET_RE.sub("[REDACTED]", text or "")
-
-
-def _wilson_lcb(successes: int, n: int) -> float:
-    """Wilson 95% lower confidence bound for a binomial rate."""
-    return float(wilson_interval(successes, n)[0])
 
 
 def _suffix_kgrams(labels: list[str], k: int = 3) -> set[tuple[str, ...]]:
@@ -198,8 +199,30 @@ class ExperienceStore:
                 return False
         return True
 
+    @staticmethod
+    def _previously_enriched(store, spans: list) -> bool:
+        """True if any span decision in this trace consumed GER coaching.
+
+        The gateway records enforced/shadow lesson ids on the Decision; a
+        trace that already consumed coaching must never be re-ingested
+        (self-reinforcement loop). Store errors fail closed (treat as
+        enriched) rather than admitting on a guess.
+        """
+        getter = getattr(store, "decision_for", None)
+        if not callable(getter):
+            return False
+        try:
+            for s in spans:
+                dec = getter(getattr(s, "span_id", ""))
+                if dec is not None and (getattr(dec, "ger_lesson_ids", None) or []):
+                    return True
+        except Exception:
+            return True  # fail closed: unknown provenance -> do not admit
+        return False
+
     def _admit(self, trace, spans: list, namespace: str,
-               tier: str = "standard") -> tuple[bool, str]:
+               tier: str = "standard",
+               previously_enriched: bool = False) -> tuple[bool, str]:
         if trace is None or trace.ended_at is None:
             return False, "not_terminal"
         if trace.outcome not in (OUTCOME_OK, OUTCOME_FAIL):
@@ -210,7 +233,8 @@ class ExperienceStore:
         if flags & _SECURITY_FLAGS or any("inject" in f.lower() for f in flags):
             return False, "security_flag"
         meta = getattr(trace, "meta", None) or {}
-        if meta.get("previously_enriched") or meta.get("enriched"):
+        if (previously_enriched or meta.get("previously_enriched")
+                or meta.get("enriched")):
             return False, "previously_enriched"
         if not self._valid_tool_names(spans):
             return False, "tool_name_schema"
@@ -245,7 +269,7 @@ class ExperienceStore:
             ranked = sorted(
                 by_action.items(),
                 key=lambda kv: (
-                    _wilson_lcb(kv[1]["success"], kv[1]["n"]),
+                    float(wilson_interval(kv[1]["success"], kv[1]["n"])[0]),
                     self._eb_rate(kv[1]["success"], kv[1]["n"]),
                     kv[0],
                 ),
@@ -255,8 +279,8 @@ class ExperienceStore:
             neg_a, neg_rec = ranked[-1]
             if pos_a == neg_a:
                 continue
-            lcb_pos = _wilson_lcb(pos_rec["success"], pos_rec["n"])
-            lcb_neg = _wilson_lcb(neg_rec["success"], neg_rec["n"])
+            lcb_pos = float(wilson_interval(pos_rec["success"], pos_rec["n"])[0])
+            lcb_neg = float(wilson_interval(neg_rec["success"], neg_rec["n"])[0])
             div = lcb_pos - lcb_neg
             if lcb_pos <= self.alpha or div <= self.lcb_min:
                 continue
@@ -291,16 +315,18 @@ class ExperienceStore:
         if trace is None:
             return []
         spans = store.spans_for(trace_id)
-        tier = "standard"
         try:
-            from .reputation import agent_tier_for_store
+            from .policy import agent_tier_for_store
             tier = agent_tier_for_store(
                 store, getattr(trace, "agent_id", ""),
                 before=trace.ended_at,
-            )
+            ).tier
         except Exception:
-            tier = "standard"
-        ok, _reason = self._admit(trace, spans, namespace, tier=tier)
+            return []  # fail closed: unknown agent trust -> never admit
+        ok, _reason = self._admit(
+            trace, spans, namespace, tier=tier,
+            previously_enriched=self._previously_enriched(store, spans),
+        )
         if not ok:
             return []
         completed_at = float(now if now is not None else (trace.ended_at or time.time()))
@@ -461,7 +487,46 @@ class ExperienceStore:
         out: list[str] = []
         for l in lessons:
             text = l.compiled_text or self.compiler.compile(l)
+            # A bare header means the compiler rejected this lesson (unsafe
+            # symbol): never emit it as if it were coaching content.
+            if text == "[AEGIS_EXPERIENCE]":
+                continue
             if text not in seen:
                 seen.add(text)
                 out.append(text)
         return out
+
+
+def build_experience_from_store(store, *, config=None, namespace: str = "default") -> dict:
+    """Ingest all terminal traces (in causal ended_at order) into ExperienceStore."""
+    exp = ExperienceStore(config)
+    traces = [t for t in store.all_traces()]
+    traces.sort(key=lambda t: (t.ended_at or t.started_at, t.trace_id))
+    admitted = 0
+    lessons = 0
+    rejected: dict[str, int] = defaultdict(int)
+    for t in traces:
+        spans = store.spans_for(t.trace_id)
+        try:
+            from .policy import agent_tier_for_store
+            tier = agent_tier_for_store(store, t.agent_id,
+                                        before=t.ended_at).tier
+        except Exception:
+            tier = "probation"  # fail closed: unknown trust never contributes
+        ok, reason = exp._admit(
+            t, spans, namespace, tier=tier,
+            previously_enriched=exp._previously_enriched(store, spans),
+        )
+        if not ok:
+            rejected[reason] += 1
+            continue
+        out = exp.ingest_trace(store, t.trace_id, namespace=namespace,
+                               now=t.ended_at or t.started_at)
+        admitted += 1
+        if not out:
+            rejected["no_divergent_motif"] += 1
+    # Distinct lessons held, not per-ingest returns (upserts re-return the
+    # same lesson_id; counting returns inflates the total).
+    lessons = len(exp.lessons)
+    return {"experience": exp, "admitted_traces": admitted,
+            "lessons": lessons, "rejected": dict(rejected)}

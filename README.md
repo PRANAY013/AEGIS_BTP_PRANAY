@@ -150,7 +150,7 @@ aegis/              core Python package (numpy-only core)
   datasets.py, real_bench.py, report.py, cli.py       # real-trace runner + CLI
 benchmarks/bfcl/    BFCL v3 adapter + isolated venv requirements
 dashboard/          M5 self-contained HTML dashboard renderer
-tests/              unit, integration, HTTP, and honesty regression tests (19 test files)
+tests/              unit, integration, HTTP, and honesty regression tests (24 test files)
 scripts/            demo.sh, real_run.sh, live_check.py, tool_agent_live.py
 docs/               specs, status audit, evolution plan, architecture, API, evaluation, results
 data/               sample_traces.jsonl (30 real-shaped), live_eval.jsonl (10 labelled)

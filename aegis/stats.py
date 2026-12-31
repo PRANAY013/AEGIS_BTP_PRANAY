@@ -33,6 +33,95 @@ def wilson_interval(successes: int, n: int, z: float = 1.959963984540054
     return max(0.0, center - half), min(1.0, center + half)
 
 
+def sigmoid(z: np.ndarray) -> np.ndarray:
+    """Numerically stable logistic sigmoid."""
+    out = np.empty_like(z, dtype=float)
+    pos = z >= 0
+    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
+    ez = np.exp(z[~pos])
+    out[~pos] = ez / (1.0 + ez)
+    return out
+
+
+def binary_nll(logits: np.ndarray, y: np.ndarray, temperature: float = 1.0) -> float:
+    """Temperature-scaled binary cross-entropy (numpy-only)."""
+    s = np.asarray(logits, dtype=float) / max(float(temperature), 1e-6)
+    y = np.asarray(y, dtype=float)
+    loss = np.logaddexp(0.0, s) - y * s
+    return float(loss.mean()) if loss.size else 0.0
+
+
+def expected_calibration_error(p, y, bins: int = 10) -> float:
+    """Equal-width binned ECE (p==1.0 counted in the last bin)."""
+    p = np.asarray(p, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = p.size
+    if n == 0:
+        return 0.0
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    ece = 0.0
+    for i in range(bins):
+        lo, hi = edges[i], edges[i + 1]
+        mask = (p >= lo) & (p < hi) if i < bins - 1 else (p >= lo) & (p <= hi)
+        if not np.any(mask):
+            continue
+        conf = float(p[mask].mean())
+        acc = float(y[mask].mean())
+        ece += (float(mask.sum()) / n) * abs(acc - conf)
+    return float(ece)
+
+
+def conformal_quantile(scores: list[float], alpha: float = 0.1) -> float:
+    """Finite-sample split-conformal quantile of nonconformity scores.
+
+    Returns the ceil((n+1)(1-alpha))-th smallest calibration score (clamped to
+    the available range). ``scores`` are e.g. ``1 - p_true_label``.
+    """
+    vals = sorted(float(s) for s in scores)
+    if not vals:
+        return 1.0
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must be in (0, 1)")
+    k = math.ceil((len(vals) + 1) * (1.0 - alpha))
+    k = max(1, min(len(vals), k))
+    return vals[k - 1]
+
+
+def conformal_prediction_set(prob_good: float, q_hat: float) -> tuple[int, ...]:
+    """Binary split-conformal prediction set from P(label=1) and threshold q_hat.
+
+    A label is included when its probability >= 1 - q_hat. Returns (), (0,), (1,)
+    or the ambiguous set (0, 1). Callers should abstain unless the set is a
+    singleton.
+    """
+    cutoff = 1.0 - float(q_hat)
+    p1 = float(prob_good)
+    p0 = 1.0 - p1
+    out = []
+    if p0 >= cutoff - 1e-12:
+        out.append(0)
+    if p1 >= cutoff - 1e-12:
+        out.append(1)
+    return tuple(out)
+
+
+# Student-t two-sided 0.975 critical values by degrees of freedom (df 1..30);
+# normal approx (1.96) beyond. Keeps the sweep numpy-only, no scipy.
+_T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+    8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145,
+    15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086, 21: 2.080,
+    22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060, 26: 2.056, 27: 2.052, 28: 2.048,
+    29: 2.045, 30: 2.042,
+}
+
+
+def t_crit_95(df: int) -> float:
+    if df <= 0:
+        return float("nan")
+    return _T_CRIT_95.get(df, 1.96)
+
+
 def _cluster_boot_means(d: np.ndarray, clusters: np.ndarray, iters: int, seed: int) -> np.ndarray:
     """Cluster-resample (episode/trace block bootstrap) means of ``d``."""
     uniq = list(dict.fromkeys(clusters.tolist()))

@@ -46,12 +46,6 @@ _SHAREGPT_ROLE_MAP = {
 }
 
 
-def _content_to_str(value) -> str:
-    """Plain-text view of a message content field (delegates to the canonical
-    ``providers.content_to_text``; stripped so callers can skip empties)."""
-    return content_to_text(value).strip()
-
-
 def _normalized_message(role: str, content, extra: dict | None = None) -> dict:
     msg: dict = {"role": role, "content": content}
     if extra:
@@ -98,7 +92,7 @@ def _turns_from_record(obj: dict) -> list[dict]:
     for m in raw:
         history.append(m)
         if m.get("role") in _USER_ROLES:
-            text = _content_to_str(m.get("content"))
+            text = content_to_text(m.get("content")).strip()
             if text:
                 turns.append({
                     "prompt": text,
@@ -160,6 +154,17 @@ def llm_prompts(scenarios) -> list[str]:
             if step.get("type") == "llm" and step.get("prompt"):
                 out.append(step["prompt"])
     return out
+
+
+def prompt_groups(scenarios) -> list[str]:
+    """Group key per llm prompt (intent/duplication group when available)."""
+    groups: list[str] = []
+    for sc in scenarios:
+        dg = sc.labels.get("dup_group") if isinstance(getattr(sc, "labels", None), dict) else None
+        for step in sc.steps:
+            if step.get("type") == "llm" and step.get("prompt"):
+                groups.append(f"group:{dg}" if dg is not None else f"prompt:{step['prompt']}")
+    return groups
 
 
 def llm_items(scenarios) -> list[dict]:

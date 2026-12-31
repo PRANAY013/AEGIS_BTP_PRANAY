@@ -222,7 +222,7 @@ class AegisConfig:
     atp_model_path: str = ""        # trained TrajectoryPredictor JSON (fail-closed if absent)
     experience_path: str = ""       # ExperienceStore JSON for GER
     ger_enforce: bool = False       # shadow-only by default (M3 gate)
-    # deterministic agent promotion / quarantine (reputation.py)
+    # deterministic agent promotion / quarantine (policy.py)
     agent_tiering: bool = True
     agent_recent_limit: int = 50    # completed traces in the rolling window
     agent_min_promote: int = 8      # clean traces required before promotion

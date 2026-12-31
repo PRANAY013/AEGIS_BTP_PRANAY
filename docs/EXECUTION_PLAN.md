@@ -56,8 +56,10 @@ measurable gate; a step is only checked off when its gate passes on the repo.
 - [x] `aegis/predictor.py`: WL/dynamic/embedding prefix featurizer + multi-head
       logistic ATP (≤ 1–2 ms).
 - [x] `aegis/experience.py`: partitioned `ExperienceStore`, contrastive branch
-      divergence, deterministic ≤96-token `LessonCompiler`; cache keys computed
-      on pre-enrichment messages.
+      divergence, deterministic ≤96-token `LessonCompiler`. Cache identity is
+      lesson-isolated in enforce mode (lookup+store on the enriched key) while
+      the recorded span fingerprint stays on pre-enrichment messages; shadow
+      mode keeps pre-enrichment keys.
 - [x] Deterministic agent promotion/quarantine (`aegis/reputation.py`):
       Wilson-LCB trust tiers from completed traces. Poor agents (clean-success
       rate < 0.5 over ≥5 traces, or any security flag) are quarantined to
@@ -68,14 +70,16 @@ measurable gate; a step is only checked off when its gate passes on the repo.
       `ChatResult.agent_tier`, metrics, and the HTTP `aegis` payload.
 - Gate: ✅ zero temporal / task-ID / enrichment leakage in automated audit
   tests (`leakage_audit` ok on all three invariants); end-to-end p95 ≤ 15 ms
-  (gateway cognitive p95 `0.432 ms`, ATP predict p95 ≈ `0.08 ms` on the
-  300-trace Tier-B mock run, 0 budget overruns). **Caveats, measured not
-  hidden:** mock ATP calibration is weak — ECE_test `0.069` (the `atp-fit`
-  CLI's strict 0.05 threshold is *not* met and it exits non-zero; conformal
-  coverage `0.883` vs 0.90 nominal at α=0.1); GER built 7 lessons from 25
-  admitted traces (the other 275 hit the 25/agent anti-Sybil cap because the
-  mock workload is a single agent). All of this is the offline mock
-  mechanism check, not real-model ATP/GER evidence (Step 5/6).
+  (gateway cognitive p95 ≈ `0.45–0.5 ms`, ATP predict p95 ≈ `0.08 ms` on the
+  300-trace Tier-B mock run; wall-clock budget overruns are load-sensitive and
+  the end-to-end test allows ≤5% tail instead of asserting exact zero).
+  **Caveats, measured not hidden:** mock ATP calibration is weak — ECE_test
+  `0.069` (the `atp-fit` CLI's strict 0.05 threshold is *not* met and it exits
+  non-zero; conformal coverage `0.883` vs 0.90 nominal at α=0.1); GER admitted
+  25 traces and produced **4 distinct lessons** (7 per-ingest upsert returns;
+  the other 275 traces hit the 25/agent anti-Sybil cap because the mock
+  workload is a single agent). All of this is the offline mock mechanism check,
+  not real-model ATP/GER evidence (Step 5/6).
 
 ## Step 5 · M4 — Real benchmark split + baselines
 - [ ] Expand BFCL v3 adapter to multi-turn categories; group-disjoint

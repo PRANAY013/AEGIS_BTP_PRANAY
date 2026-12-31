@@ -137,6 +137,23 @@ def test_compiler_strips_raw_text_and_secrets():
     l.positive_action = "tool:calc sk-abcdef0123456789"
     assert c.compile(l) == "[AEGIS_EXPERIENCE]"
     assert "[REDACTED]" in redact("api_key=sk-abcdef0123456789")
+    # Secret shapes beyond sk- are rejected too, and a header-only compile
+    # result is never emitted by compile_lessons.
+    ok = ContrastiveLesson(
+        lesson_id="l2", namespace="default", toolset_fingerprint="fp",
+        schema_version=2, motif=("tool:calc",), positive_action="tool:calc",
+        negative_action="tool:search", support_pos=3, support_pos_success=3,
+        support_neg=2, support_neg_success=0, lcb=0.61, source_task_id="t2",
+        completed_at=1.0,
+    )
+    for secret in ("AKIAIOSFODNN7EXAMPLE", "ghp_" + "A" * 30, "a" * 40,
+                   "xoxb-1234567890-abcdef"):
+        bad = ContrastiveLesson(**{**ok.__dict__, "positive_action": secret})
+        assert c.compile(bad) == "[AEGIS_EXPERIENCE]"
+        assert ExperienceStore().compile_lessons([bad]) == []
+    bad = ContrastiveLesson(**{**ok.__dict__, "compiled_text": "[AEGIS_EXPERIENCE]"})
+    assert ExperienceStore().compile_lessons([bad]) == []
+    assert ExperienceStore().compile_lessons([ok]) == [c.compile(ok)]
 
 
 def test_experience_save_load_roundtrip(tmp_path):

@@ -18,165 +18,28 @@ import os
 import sys
 
 from .config import AegisConfig
+from .datasets import llm_prompts as _prompts_from_scenarios
+from .datasets import prompt_groups as _prompt_groups_from_scenarios
 from .embeddings import get_embedder
 from .eval_plane_a import harness_regression, replay_decision_layer, safety_invariants
 from .eval_plane_b import false_hit_eval, quality_eval
 from .gateway import Gateway
-from .judge import (
-    DistilledJudge,
-    conformal_eval,
-    conformal_quantile,
-    three_way_eval,
-)
+from .judge import judge_eval
 from .metrics import compute_kpis
 from . import miner
 from .mock_agent import MockAgent, run_workload
-from .policy import PolicyEngine, load_policies
+from .policy import PolicyEngine, load_policies, summarize_policies
 from .providers import ChatRequest, get_provider
-from .schema import ROUTE_LARGE
-from .stats import grouped_split_three, grouped_split_two
+from .report import render_report
+from .router import LargeOnlyRouter
+from .stats import grouped_split_three, grouped_split_two, t_crit_95 as _t_crit_95
 from .store import TraceStore
 from .workload import adversarial_pairs, generate_tier_b, generate_workload
 
 # Backwards-compatible private aliases (grouped-split logic lives in stats.py).
 _grouped_split = grouped_split_two
 _grouped_split_three = grouped_split_three
-
-
-def _render_report(bundle, out_path):
-    """Render the M5 HTML dashboard (ships inside the `aegis` package)."""
-    from .report import render_report
-    return render_report(bundle, out_path)
-
-
-class _LargeOnlyRouter:
-    """Baseline router: always the large model (a true no-optimization baseline)."""
-
-    def route(self, request):
-        return ROUTE_LARGE, 1.0
-
-
-def _prompts_from_scenarios(scenarios) -> list[str]:
-    prompts: list[str] = []
-    for sc in scenarios:
-        for step in sc.steps:
-            if step.get("type") == "llm" and step.get("prompt"):
-                prompts.append(step["prompt"])
-    return prompts
-
-
-def _prompt_groups_from_scenarios(scenarios) -> list[str]:
-    """Group key per llm prompt (intent/duplication group when available)."""
-    groups: list[str] = []
-    for sc in scenarios:
-        dg = sc.labels.get("dup_group") if isinstance(getattr(sc, "labels", None), dict) else None
-        for step in sc.steps:
-            if step.get("type") == "llm" and step.get("prompt"):
-                groups.append(f"group:{dg}" if dg is not None else f"prompt:{step['prompt']}")
-    return groups
-
-
-
-
-def _judge_eval(config, prompts, seed=42, gold_map=None, groups=None):
-    """Distil a local judge from a noisy 'LLM-judge' teacher; score vs GOLD.
-
-    Builds a labelled (answer -> good?) dataset from the provider, splits
-    train/cal/test BY PROMPT GROUP (no identical prompt/intent leaks across
-    sides), trains the student on the TEACHER's (noisy) labels, fits scalar
-    temperature T on the group-disjoint cal split (gold labels), and reports
-    kappas + post-scaling calibration on the held-out test split. Gold is the
-    exact mock oracle by default, or human labels if `gold_map` is provided.
-    Non-mock providers must supply real gold labels.
-    """
-    import random
-
-    from .gold import gold_label
-
-    provider_kind = getattr(config, "provider", "mock")
-    if provider_kind != "mock" and gold_map is None:
-        raise RuntimeError(
-            f"_judge_eval requires explicit gold labels for provider {provider_kind!r}; "
-            "refusing mock ::DEGRADED grading"
-        )
-
-    rng = random.Random(seed)
-    provider = get_provider(config)
-    embedder = get_embedder(config)
-    small, large = config.small_model, config.large_model
-    base_groups = list(groups) if groups is not None else [f"prompt:{p}" for p in prompts]
-    if len(base_groups) != len(prompts):
-        raise ValueError("groups must align with prompts")
-
-    texts: list[str] = []
-    gold: list[int] = []
-    row_groups: list = []
-    for p, grp in zip(prompts, base_groups):
-        for model in (small, large):
-            ans = provider.complete(ChatRequest(model=model, messages=[{"role": "user", "content": p}])).text
-            texts.append(ans)
-            if gold_map is not None and ans in gold_map:
-                label = int(gold_map[ans])
-            else:
-                if provider_kind != "mock":
-                    raise ValueError(
-                        f"gold map is missing label for answer {ans!r} on provider {provider_kind!r}"
-                    )
-                label = gold_label(ans, gold_map)
-            gold.append(label)
-            row_groups.append(grp)
-    if len(set(gold)) < 2:  # need both classes to train/evaluate meaningfully
-        return None
-
-    # noisy teacher = gold with ~12% label flips (simulates an imperfect LLM judge)
-    teacher = [g if rng.random() > 0.12 else 1 - g for g in gold]
-
-    train, cal, test = _grouped_split_three(row_groups, labels=gold, seed=seed)
-
-    # Small-n guard: a tiny/degenerate TEST split yields a meaningless kappa.
-    if (len(test) < 20 or len({gold[i] for i in test}) < 2
-            or len(train) == 0 or len({gold[i] for i in train}) < 2):
-        return None
-
-    judge = DistilledJudge(embedder, epochs=config.judge_epochs, lr=config.judge_lr, seed=seed)
-    judge.train([texts[i] for i in train], [teacher[i] for i in train])  # student learns from TEACHER
-
-    # Pre-scaling calibration on test (diagnostic baseline) and temperature fit on cal.
-    calib_raw = judge.calibration([texts[i] for i in test], [gold[i] for i in test])
-    temperature = judge.fit_temperature(
-        [texts[i] for i in cal], [gold[i] for i in cal]
-    ) if cal else 1.0
-
-    student_test = [1 if judge.score(texts[i]) >= 0.5 else 0 for i in test]
-    teacher_test = [teacher[i] for i in test]
-    gold_test = [gold[i] for i in test]
-    kappas = three_way_eval(student_test, teacher_test, gold_test)
-    calib = judge.calibration([texts[i] for i in test], gold_test)
-
-    # Split-conformal abstention at alpha=0.1: calibrate nonconformity on cal.
-    alpha = 0.1
-    if cal:
-        cal_probs = judge.score_batch([texts[i] for i in cal])
-        cal_scores = [1.0 - (p if gold[i] == 1 else 1.0 - p)
-                      for p, i in zip(cal_probs, cal)]
-        q_hat = conformal_quantile(cal_scores, alpha=alpha)
-    else:
-        q_hat = 1.0
-    test_probs = judge.score_batch([texts[i] for i in test])
-    conformal = conformal_eval(test_probs, gold_test, q_hat, alpha=alpha)
-    return {
-        **kappas,
-        "calibration": calib,
-        "calibration_raw": calib_raw,
-        "temperature": round(float(temperature), 4),
-        "conformal": conformal,
-        "n_train": len(train),
-        "n_cal": len(cal),
-        "n_test": len(test),
-        "n_train_groups": len({row_groups[i] for i in train}),
-        "n_cal_groups": len({row_groups[i] for i in cal}),
-        "n_test_groups": len({row_groups[i] for i in test}),
-    }
+_judge_eval = judge_eval
 
 
 # ------------------------------------------------------------------ bench
@@ -194,7 +57,7 @@ def _run_corpus(cfg, scenarios, out, label, false_hit, judge):
     base_cfg = dataclasses.replace(cfg_l, default_cache_mode="off", policy_enforce=False)
     base_store = TraceStore(os.path.join(out, f"{label}_baseline.sqlite"))
     gw_base = Gateway(base_cfg, base_store, policy_engine=PolicyEngine([], enforce=False))
-    gw_base.router = _LargeOnlyRouter()
+    gw_base.router = LargeOnlyRouter()
     run_workload(MockAgent(gw_base, base_store), scenarios)
 
     # mine policies from baseline traces
@@ -228,12 +91,7 @@ def _run_corpus(cfg, scenarios, out, label, false_hit, judge):
     fragment = {
         "kpis": kpis, "safety": safety, "regression": regression, "rq1": rq1,
         "failure_report": failure, "gateway_metrics": gw_metrics, "plane_a": plane_a,
-        "policies_summary": {
-            "total": len(policies),
-            "cache_eligible": sum(1 for p in policies if p.action == "cache-eligible"),
-            "prune_recommend": sum(1 for p in policies if p.action == "prune-recommend"),
-            "risk_flag": sum(1 for p in policies if p.action == "risk-flag"),
-        },
+        "policies_summary": summarize_policies(policies),
         "corpus": {
             "n_requests": plane_a.get("n"),
             "measured_exact_dup_rate": plane_a.get("exact_hit_rate"),
@@ -261,7 +119,7 @@ def _offline_mock_config(config_path: str | None, seed: int) -> AegisConfig:
 
 
 def cmd_bench(args) -> int:
-    from .gold import load_gold
+    from .judge import load_gold
 
     cfg = _offline_mock_config(args.config, args.seed)
     os.makedirs(args.out, exist_ok=True)
@@ -308,7 +166,7 @@ def cmd_bench(args) -> int:
     print("[5/5] writing artifacts + HTML report")
     with open(os.path.join(args.out, "kpis.json"), "w") as fh:
         json.dump(bundle, fh, indent=2, default=str)
-    report_path = _render_report(bundle, os.path.join(args.out, "report.html"))
+    report_path = render_report(bundle, os.path.join(args.out, "report.html"))
 
     def _v(h, k):
         x = h.get(k)
@@ -332,23 +190,6 @@ def cmd_bench(args) -> int:
 
 
 # ------------------------------------------------------------------ sweep
-# Student-t two-sided 0.975 critical values by degrees of freedom (df 1..30);
-# normal approx (1.96) beyond. Keeps the sweep numpy-only, no scipy.
-_T_CRIT_95 = {
-    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
-    8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145,
-    15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086, 21: 2.080,
-    22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060, 26: 2.056, 27: 2.052, 28: 2.048,
-    29: 2.045, 30: 2.042,
-}
-
-
-def _t_crit_95(df: int) -> float:
-    if df <= 0:
-        return float("nan")
-    return _T_CRIT_95.get(df, 1.96)
-
-
 def cmd_sweep(args) -> int:
     """Multi-seed sweep: run the Tier-B (headline) pipeline across K seeds and
     report ACROSS-seed mean ± SD and a t-based 95% CI for the headline KPIs
@@ -464,7 +305,7 @@ def cmd_report(args) -> int:
         bundle = json.load(fh)
     if "kpis" not in bundle:  # allow a bare kpis dict
         bundle = {"kpis": bundle}
-    path = _render_report(bundle, args.out)
+    path = render_report(bundle, args.out)
     print(f"wrote {path}")
     return 0
 
@@ -496,7 +337,7 @@ def cmd_gateway(args) -> int:
 # ------------------------------------------------------------------ M3 ATP / GER
 def cmd_atp_fit(args) -> int:
     """Fit and audit the M3 ATP on group-disjoint splits of a recorded store."""
-    from .m3_fit import fit_and_evaluate_atp
+    from .predictor import fit_and_evaluate_atp
 
     cfg = AegisConfig.load(args.config)
     store = TraceStore(args.db)
@@ -520,7 +361,7 @@ def cmd_atp_fit(args) -> int:
 
 def cmd_ger_build(args) -> int:
     """Build a partitioned ExperienceStore index from completed traces."""
-    from .m3_fit import build_experience_from_store
+    from .experience import build_experience_from_store
 
     cfg = AegisConfig.load(args.config)
     store = TraceStore(args.db)

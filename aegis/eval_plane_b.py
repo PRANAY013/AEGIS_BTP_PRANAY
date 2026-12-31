@@ -137,11 +137,6 @@ def quality_eval(scenarios_or_prompts, config, provider=None, oracle: Optional[T
     }
 
 
-def _resolve_verifier(verifier):
-    """Use the supplied verifier, else the canonical HeuristicVerifier."""
-    return verifier if verifier is not None else HeuristicVerifier()
-
-
 def _run_verifier(verifier, a: str, b: str) -> bool:
     if hasattr(verifier, "verify"):
         return bool(verifier.verify(a, b))
@@ -158,7 +153,7 @@ def false_hit_eval(pairs, config, verifier=None) -> dict:
     """
     embedder = get_embedder(config)
     threshold = float(getattr(config, "similarity_threshold", 0.83))
-    verifier = _resolve_verifier(verifier)
+    verifier = verifier if verifier is not None else HeuristicVerifier()
 
     hits = 0
     false_hits: list[tuple] = []

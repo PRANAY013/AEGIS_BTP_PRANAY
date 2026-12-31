@@ -12,21 +12,21 @@ so the same data reproduces the same scorer.
 """
 from __future__ import annotations
 
+import csv
+import json
 import math
+import os
+from typing import Optional
 
 import numpy as np
 
 from . import stats
-
-
-def _sigmoid(z: np.ndarray) -> np.ndarray:
-    """Numerically stable logistic sigmoid."""
-    out = np.empty_like(z, dtype=float)
-    pos = z >= 0
-    out[pos] = 1.0 / (1.0 + np.exp(-z[pos]))
-    ez = np.exp(z[~pos])
-    out[~pos] = ez / (1.0 + ez)
-    return out
+from .embeddings import get_embedder
+from .providers import ChatRequest, get_provider
+from .stats import (
+    conformal_prediction_set, conformal_quantile, grouped_split_three,
+    sigmoid as _sigmoid,
+)
 
 
 def quality_label_from_answer(answer: str) -> int:
@@ -37,6 +37,25 @@ def quality_label_from_answer(answer: str) -> int:
     answer can diverge from canonical, so it is the ground-truth quality signal.
     """
     return 0 if "::DEGRADED" in (answer or "") else 1
+
+
+def load_gold(path: Optional[str]) -> Optional[dict[str, int]]:
+    """Load a human gold map (answer_text -> 0/1), or None if no file given."""
+    if not path or not os.path.exists(path):
+        return None
+    if path.endswith(".json"):
+        with open(path) as fh:
+            return {str(k): int(v) for k, v in json.load(fh).items()}
+    with open(path, newline="") as fh:
+        rows = [r for r in csv.reader(fh) if len(r) >= 2]
+    return {str(r[0]): int(r[1]) for r in rows}
+
+
+def gold_label(answer: str, gold_map: Optional[dict[str, int]]) -> int:
+    """Human label if present for this answer, else the exact mock-world oracle."""
+    if gold_map is not None and answer in gold_map:
+        return int(gold_map[answer])
+    return quality_label_from_answer(answer)
 
 
 class DistilledJudge:
@@ -85,9 +104,7 @@ class DistilledJudge:
 
     @staticmethod
     def _nll(z: np.ndarray, y: np.ndarray, temperature: float) -> float:
-        s = z / max(float(temperature), 1e-6)
-        # numerically stable binary cross-entropy
-        return float(np.mean(np.logaddexp(0.0, s) - y * s))
+        return stats.binary_nll(z, y, temperature)
 
     def fit_temperature(self, texts: list[str], labels: list[int]) -> float:
         """Fit scalar temperature T on a calibration split by minimizing NLL.
@@ -150,54 +167,9 @@ class DistilledJudge:
             return {"ece": 0.0, "brier": 0.0}
         p = np.asarray(self.score_batch(texts), dtype=float)
         y = np.asarray(list(labels), dtype=float)
-        n = p.size
         brier = float(np.mean((p - y) ** 2))
-        edges = np.linspace(0.0, 1.0, bins + 1)
-        ece = 0.0
-        for i in range(bins):
-            lo, hi = edges[i], edges[i + 1]
-            # include right edge only in the last bin so p==1.0 is counted
-            mask = (p >= lo) & (p < hi) if i < bins - 1 else (p >= lo) & (p <= hi)
-            if not np.any(mask):
-                continue
-            conf = float(p[mask].mean())
-            acc = float(y[mask].mean())
-            ece += (float(mask.sum()) / n) * abs(acc - conf)
-        return {"ece": float(ece), "brier": brier}
-
-
-def conformal_quantile(scores: list[float], alpha: float = 0.1) -> float:
-    """Finite-sample split-conformal quantile of nonconformity scores.
-
-    Returns the ceil((n+1)(1-alpha))-th smallest calibration score (clamped to
-    the available range). ``scores`` are e.g. ``1 - p_true_label``.
-    """
-    vals = sorted(float(s) for s in scores)
-    if not vals:
-        return 1.0
-    if not (0.0 < alpha < 1.0):
-        raise ValueError("alpha must be in (0, 1)")
-    k = math.ceil((len(vals) + 1) * (1.0 - alpha))
-    k = max(1, min(len(vals), k))
-    return vals[k - 1]
-
-
-def conformal_prediction_set(prob_good: float, q_hat: float) -> tuple[int, ...]:
-    """Binary split-conformal prediction set from P(label=1) and threshold q_hat.
-
-    A label is included when its probability >= 1 - q_hat. Returns (), (0,), (1,)
-    or the ambiguous set (0, 1). Callers should abstain unless the set is a
-    singleton.
-    """
-    cutoff = 1.0 - float(q_hat)
-    p1 = float(prob_good)
-    p0 = 1.0 - p1
-    out = []
-    if p0 >= cutoff - 1e-12:
-        out.append(0)
-    if p1 >= cutoff - 1e-12:
-        out.append(1)
-    return tuple(out)
+        return {"ece": stats.expected_calibration_error(p, y, bins),
+                "brier": brier}
 
 
 def conformal_eval(probs_good: list[float], labels: list[int], q_hat: float,
@@ -248,4 +220,106 @@ def three_way_eval(student_preds: list[int], teacher_preds: list[int],
         "kappa_student_gold": stats.cohen_kappa(student_preds, gold),
         "kappa_teacher_gold": stats.cohen_kappa(teacher_preds, gold),
         "kappa_student_teacher": stats.cohen_kappa(student_preds, teacher_preds),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Offline judge distillation/evaluation pipeline
+# ---------------------------------------------------------------------------
+def judge_eval(config, prompts, seed=42, gold_map=None, groups=None):
+    """Distil a local judge from a noisy 'LLM-judge' teacher; score vs GOLD.
+
+    Builds a labelled (answer -> good?) dataset from the provider, splits
+    train/cal/test BY PROMPT GROUP (no identical prompt/intent leaks across
+    sides), trains the student on the TEACHER's (noisy) labels, fits scalar
+    temperature T on the group-disjoint cal split (gold labels), and reports
+    kappas + post-scaling calibration on the held-out test split. Gold is the
+    exact mock oracle by default, or human labels if `gold_map` is provided.
+    Non-mock providers must supply real gold labels.
+    """
+    import random
+
+    provider_kind = getattr(config, "provider", "mock")
+    if provider_kind != "mock" and gold_map is None:
+        raise RuntimeError(
+            f"_judge_eval requires explicit gold labels for provider {provider_kind!r}; "
+            "refusing mock ::DEGRADED grading"
+        )
+
+    rng = random.Random(seed)
+    provider = get_provider(config)
+    embedder = get_embedder(config)
+    small, large = config.small_model, config.large_model
+    base_groups = list(groups) if groups is not None else [f"prompt:{p}" for p in prompts]
+    if len(base_groups) != len(prompts):
+        raise ValueError("groups must align with prompts")
+
+    texts: list[str] = []
+    gold: list[int] = []
+    row_groups: list = []
+    for p, grp in zip(prompts, base_groups):
+        for model in (small, large):
+            ans = provider.complete(ChatRequest(model=model, messages=[{"role": "user", "content": p}])).text
+            texts.append(ans)
+            if gold_map is not None and ans in gold_map:
+                label = int(gold_map[ans])
+            else:
+                if provider_kind != "mock":
+                    raise ValueError(
+                        f"gold map is missing label for answer {ans!r} on provider {provider_kind!r}"
+                    )
+                label = gold_label(ans, gold_map)
+            gold.append(label)
+            row_groups.append(grp)
+    if len(set(gold)) < 2:  # need both classes to train/evaluate meaningfully
+        return None
+
+    # noisy teacher = gold with ~12% label flips (simulates an imperfect LLM judge)
+    teacher = [g if rng.random() > 0.12 else 1 - g for g in gold]
+
+    train, cal, test = grouped_split_three(row_groups, labels=gold, seed=seed)
+
+    # Small-n guard: a tiny/degenerate TEST split yields a meaningless kappa.
+    if (len(test) < 20 or len({gold[i] for i in test}) < 2
+            or len(train) == 0 or len({gold[i] for i in train}) < 2):
+        return None
+
+    judge = DistilledJudge(embedder, epochs=config.judge_epochs, lr=config.judge_lr, seed=seed)
+    judge.train([texts[i] for i in train], [teacher[i] for i in train])  # student learns from TEACHER
+
+    # Pre-scaling calibration on test (diagnostic baseline) and temperature fit on cal.
+    calib_raw = judge.calibration([texts[i] for i in test], [gold[i] for i in test])
+    temperature = judge.fit_temperature(
+        [texts[i] for i in cal], [gold[i] for i in cal]
+    ) if cal else 1.0
+
+    student_test = [1 if judge.score(texts[i]) >= 0.5 else 0 for i in test]
+    teacher_test = [teacher[i] for i in test]
+    gold_test = [gold[i] for i in test]
+    kappas = three_way_eval(student_test, teacher_test, gold_test)
+    calib = judge.calibration([texts[i] for i in test], gold_test)
+
+    # Split-conformal abstention at alpha=0.1: calibrate nonconformity on cal.
+    alpha = 0.1
+    if cal:
+        cal_probs = judge.score_batch([texts[i] for i in cal])
+        cal_scores = [1.0 - (p if gold[i] == 1 else 1.0 - p)
+                      for p, i in zip(cal_probs, cal)]
+        q_hat = conformal_quantile(cal_scores, alpha=alpha)
+    else:
+        q_hat = 1.0
+    test_probs = judge.score_batch([texts[i] for i in test])
+    conformal = conformal_eval(test_probs, gold_test, q_hat, alpha=alpha)
+    return {
+        **kappas,
+        "calibration": calib,
+        "calibration_raw": calib_raw,
+        "temperature": round(float(temperature), 4),
+        "conformal": conformal,
+        "n_train": len(train),
+        "n_cal": len(cal),
+        "n_test": len(test),
+        "n_train_groups": len({row_groups[i] for i in train}),
+        "n_cal_groups": len({row_groups[i] for i in cal}),
+        "n_test_groups": len({row_groups[i] for i in test}),
     }

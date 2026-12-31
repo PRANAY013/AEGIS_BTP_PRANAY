@@ -43,22 +43,11 @@ from .gateway import Gateway
 from .metrics import compute_kpis
 from . import miner
 from .mock_agent import MockAgent, run_workload
-from .policy import PolicyEngine, load_policies
+from .policy import PolicyEngine, load_policies, summarize_policies
 from .providers import ChatRequest, ProviderError, get_provider
 from .report import render_report
-from .schema import ROUTE_LARGE
+from .router import LargeOnlyRouter
 from .store import TraceStore
-
-
-class _LargeOnlyRouter:
-    """Baseline router: always the large model (a true no-optimization baseline).
-
-    Mirrors the baseline router used by ``aegis bench`` so the real-trace
-    baseline is an honest no-op (no cache, no down-routing) to measure against.
-    """
-
-    def route(self, request):
-        return ROUTE_LARGE, 1.0
 
 
 def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
@@ -113,7 +102,7 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
     base_cfg = dataclasses.replace(cfg, default_cache_mode="off", policy_enforce=False)
     base_store = TraceStore(os.path.join(out_dir, f"{label}_baseline.sqlite"))
     gw_base = Gateway(base_cfg, base_store, policy_engine=PolicyEngine([], enforce=False))
-    gw_base.router = _LargeOnlyRouter()
+    gw_base.router = LargeOnlyRouter()
     run_workload(MockAgent(gw_base, base_store), scenarios)
 
     # --- mine policies from the baseline traces ---
@@ -155,12 +144,7 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
         "failure_report": failure,
         "gateway_metrics": gw_metrics,
         "plane_a": plane_a,
-        "policies_summary": {
-            "total": len(policies),
-            "cache_eligible": sum(1 for p in policies if p.action == "cache-eligible"),
-            "prune_recommend": sum(1 for p in policies if p.action == "prune-recommend"),
-            "risk_flag": sum(1 for p in policies if p.action == "risk-flag"),
-        },
+        "policies_summary": summarize_policies(policies),
         "corpus": {
             "tier": tier_label,
             "n_conversations": stats["n_conversations"],

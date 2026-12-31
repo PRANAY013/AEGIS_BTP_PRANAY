@@ -304,10 +304,6 @@ def _adjusted_rand_index(a: np.ndarray, b: np.ndarray) -> float:
 # learned ablation
 # ---------------------------------------------------------------------------
 
-def _trace_ids_ordered(store) -> list[str]:
-    return list(store.all_trace_ids())
-
-
 def _structural_features(store, trace_ids: list[str]):
     """Per-trace node-bigram count vectors over a shared vocabulary (fallback)."""
     vocab: dict[tuple[str, str], int] = {}
@@ -374,7 +370,7 @@ def node2vec_ablation(
     ``n_seeds`` (>= 10) independently seeded k-means restarts, which is far less
     noisy than the old 2-seed estimate. Runs with neither optional dependency.
     """
-    trace_ids = _trace_ids_ordered(store)
+    trace_ids = list(store.all_trace_ids())
     method = "node2vec"
     try:
         X = _node2vec_trace_features(store, trace_ids, dim, seed)
@@ -522,7 +518,7 @@ def compare_methods(store, config, min_support: int = 3) -> dict:
             "prune": len(a_prune),
         },
         "overlap": {
-            "cache_jaccard": _jaccard(i_cache, a_cache),
-            "prune_jaccard": _jaccard(i_prune, a_prune),
+            "cache_jaccard": jaccard_similarity(i_cache, a_cache),
+            "prune_jaccard": jaccard_similarity(i_prune, a_prune),
         },
     }
