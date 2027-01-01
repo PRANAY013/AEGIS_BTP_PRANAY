@@ -1,4 +1,4 @@
-# AEGIS — Status Audit (2026-12-29)
+# AEGIS — Status Audit (2027-01-02)
 
 Evidence-based check against the original v2 plan
 ([docs/superpowers/specs/2026-12-28-aegis-design.md](superpowers/specs/2026-12-28-aegis-design.md)).
@@ -10,9 +10,9 @@ is treated as a real-world result.
 | Spec milestone | Status | Proof |
 |---|---|---|
 | **M1 · Gate-0 Correctness & Hygiene** | **Done** | `f092a75`, `998fa62`, `c0edc62`; 188 passed / 1 skipped offline (`pytest -o addopts=""`); `scripts/live_check.py` 6/6 on Groq before free-tier throttling; labelled oracle path + `--strict` fail-loud |
-| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (274 passed / 1 skipped as of 2027-01-02); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
+| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (292 passed / 1 skipped as of 2027-01-02); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
 | **M3 · ATP + GER Closed Loop** | **Core done (2026-12-30)** | Schema v2 + WAL additive migration (`SCHEMA_VERSION = 2`); `aegis/predictor.py` (WL/dyn/embedding prefix featurizer, multi-head logistic ATP, temperature + split-conformal, leakage audit); `aegis/experience.py` (partitioned cross-trace contrastive GER, fail-closed ≤96-token `LessonCompiler`; enforce-mode cache identity on enriched keys while span fingerprints stay pre-enrichment); `aegis/policy.py` trust tiers (deterministic Wilson-LCB agent promotion/quarantine; probation blocks exact small-origin hits, semantic cache, GER admission and down-routing). 300-trace Tier-B mock: leakage audit ok, ATP p95 ≈0.08 ms, gateway cognitive p95 ≈0.45–0.5 ms (budget 15 ms; tail is wall-clock/load-sensitive). Caveats: mock ECE_test 0.069 (CLI 0.05 gate not met, exits non-zero), conformal coverage 0.883 vs 0.90 nominal, GER admitted 25 traces / 4 distinct lessons (7 per-ingest upsert returns; other 275 traces hit the 25/agent cap). Mechanism check only — no real-model ATP/GER evidence until Steps 5–6. |
-| **M4 · Real-Benchmark Ablations & Paper** | **Smoke + prereg prep** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. Multi-category adapter + committed group-disjoint split manifest (`benchmarks/bfcl/prereg_bfcl_v3.json`, 1800 cases, 725-case test split, `prereg_sha256` committed) are ready. Still no ≥250-case live test-split run, no ≥10-seed real sweep, no B0–B5 arm results, no updated paper results. |
+| **M4 · Real-Benchmark Ablations & Paper** | **Smoke + prereg + offline arm harness** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. BFCL adapter hardened (manifest verification, split-exact evaluation, stale-result quarantine, score summaries, model/preset parity, path isolation, Qwen `reasoning_effort=none` parity) and committed group-disjoint split manifest (`benchmarks/bfcl/prereg_bfcl_v3.json`, 1800 cases, 725-case test split, `prereg_sha256` committed; 8 Python non-live categories; split fractions are by group count, so case fractions can skew). Step-6 offline arm harness implemented: B0–B5 presets, `none`/`placebo`/`flat_rag`/`ger` context modes, B5 calibrated ATP failure-risk gate, `real_bench.run_arm_bench` (`--arms`) with per-arm KPIs/reports and fresh stores. Still no ≥250-case live test-split run, no live ≥10-seed sweep, no live B0–B5 arm results, no updated paper results. |
 
 So the honest step is: **Gate-0 complete; live plumbing proven; v2 research pillars and
 publication-grade evaluation still ahead.** The simple tool agent and BFCL v3 adapter are
@@ -20,8 +20,10 @@ working scaffolding for M4, not M4 itself.
 
 ## 2. What actually works (measured)
 
-- **Offline correctness suite:** **274 passed, 1 skipped** (hermetic env fixture in
-  `tests/conftest.py`), including M3 ATP/GER/reputation regressions.
+- **Offline correctness suite:** **292 passed, 1 skipped** (293 collected; hermetic
+  env fixture in `tests/conftest.py`), including M3 ATP/GER/reputation regressions,
+  Step-6 ablation-arm tests (`tests/test_ablation_arms.py`), and BFCL hardening tests
+  (`tests/test_bfcl_adapter.py`).
 - **Offline synthetic benchmark:** `AEGIS_PROVIDER=mock ... aegis bench --n 300 --seed 42`
   reproduces the v1 shape: 93.41% cost saved, 0.9333 cache hit-rate, 0.2767 downroute
   quality Δ, 0.0 adversarial false-hit, safety 1.0, 0/300 regressions. These are
@@ -47,8 +49,10 @@ working scaffolding for M4, not M4 itself.
 
 1. **No external validity yet (the main gap).** Only 2 BFCL cases and 10 labelled
    `live_eval.jsonl` prompts have been run on hosted models; no ≥250-case held-out
-   BFCL test split, no ≥10-seed real runs, no B0–B5 ablation table, no real-trace
-   false-hit labels. Every benchmark number below is a MockProvider mechanism result.
+   BFCL test split, no live ≥10-seed runs, no live B0–B5 ablation table, no real-trace
+   false-hit labels. B0–B5 arms and their offline harness are implemented and tested,
+   but the harness is a mechanism check until run on held-out real-provider data.
+   Every benchmark number below is a MockProvider mechanism result.
 2. **RQ3 calibration/verifier evidence is still mock-shaped.** Grouped-split judge on
    the mock bench now reaches `ECE = 0.0012` (raw `0.1940`), 8 test groups / 398 rows,
    conformal coverage `1.0` at α=0.1, and adversarial false-hit is `0.0` — but the
@@ -117,14 +121,16 @@ working scaffolding for M4, not M4 itself.
 |---|---|---|
 | H1 | Bounded 429/5xx backoff in `OpenAICompatibleProvider` makes hosted Groq runs reliable without masking genuine outages. | `live_check.py` 6/6 across 3 consecutive runs; strict 429 still fails after bounded retries. |
 | H2 | Temperature scaling on grouped-split `cal` brings judge `ECE < 0.05` without dropping κ. | Group-disjoint `test` (≥8 groups, ≥200 rows); falsified if ECE ≥ 0.05. |
-| H3 | Stage-2 local NLI verifier cuts Tier-C adversarial false-hit from 0.3333 to `< 0.05` within ≤5 ms. | Existing 40 adversarial pairs + new minimal-pair set; falsified if ≥0.05 or break-even hit-rate rises above measured repetition. |
+| H3 | A local verifier cuts Tier-C adversarial false-hit from 0.3333 to `< 0.05` within ≤5 ms. **Resolved via Stage-1:** ordered-sequence `HeuristicVerifier` reaches 0.0 within ~0.01 ms; Stage-2 NLI deliberately not adopted. | Existing 40 adversarial pairs + new minimal-pair set; falsified if ≥0.05 or break-even hit-rate rises above measured repetition. |
 | H4 | Prefix-graph ATP features beat heuristic routing on BFCL multi-turn under the ≤15 ms budget. | BFCL multi-turn test split (n≥250), ≥10 seeds, paired cluster bootstrap + Holm; falsified if ≤0.01 AUROC gain or p95 >15 ms. |
 | H5 | AEGIS caching/routing preserves BFCL accuracy while cutting cost on repeated/near-duplicate calls. | Direct vs AEGIS arms on same BFCL test split; non-inferiority on pass@1 + cost CI. |
 
-**Recommended order:** H1 (unblocks all real runs) → H2/H3 (fixes documented RQ3
-failures on the offline suite) → M2 dual serving + `/health` + `/v1/models` → M3 ATP/GER
-→ M4 full BFCL ablations. Do not start M3 before H2/H3 are measured, or the cognitive
-overhead budget cannot be attributed honestly.
+**Status/order:** H1, H2, H3 (Stage-1), M2 dual serving + `/health` + `/v1/models`, and
+M3 ATP/GER are complete. **Next:** M4 live BFCL held-out test-split runs (direct vs
+AEGIS) and live B0–B5 ablations on the committed manifest, then the paper/artifact
+rewrite with real numbers. The offline arm harness and BFCL adapter hardening are
+ready; provider capacity/cost and the missing BFCL multi-seed sampling protocol are
+the gating external steps.
 
 ## 7. Progress log
 
@@ -155,7 +161,7 @@ overhead budget cannot be attributed honestly.
   persisted `Decision`. Plane-A replay now uses each span's measured
   `cognitive_latency_ms` (no fixed overhead constant; median/timed-embed
   fallback only for legacy spans without decisions). Evidence: suite
-  **227 passed / 1 skipped** at that checkpoint (now **274 passed / 1 skipped**); 300-request Tier-B gateway run p95 overhead
+  **227 passed / 1 skipped** at that checkpoint (now **292 passed / 1 skipped**); 300-request Tier-B gateway run p95 overhead
   `0.113 ms` (mean `0.084 ms`, 0 budget overruns); offline bench headline
   unchanged (93.4146% mock mechanism savings, false-hit `0.0`, judge ECE
   `0.0012`); live checks: qwen `live_check.py` 6/6, mixed-family dual smoke
@@ -222,7 +228,7 @@ overhead budget cannot be attributed honestly.
   (9) de-flaked the wall-clock `budget_exceeded_count == 0` assertion to a ≤5%
   tail consistent with the p95 gate; (10) refreshed stale STATUS_AUDIT §2/§3 and
   README test-file count. Added `tests/test_reputation.py` plus gateway/compiler
-  regressions. Evidence: suite **255 passed / 1 skipped** at that checkpoint (now **274 passed /
+  regressions. Evidence: suite **255 passed / 1 skipped** at that checkpoint (now **292 passed /
   1 skipped**); bench deterministic KPIs bit-identical to golden (93.4146% / 0.9333 /
   false-hit 0.0 / judge ECE 0.0012).
 - **2026-12-31 — Consolidation pass (Micro-Builder plan, Steps 1–11 + 13).**
@@ -250,7 +256,7 @@ overhead budget cannot be attributed honestly.
   + judge eval; `embeddings` owns embedders + ANN; `predictor`/`experience`
   own ATP + GER. Tests updated to canonical import paths; duplicate/stale
   imports and unreferenced CLI imports removed. Evidence: suite **255 passed /
-  1 skipped** at that checkpoint (now **274 passed / 1 skipped**); bench
+  1 skipped** at that checkpoint (now **292 passed / 1 skipped**); bench
   deterministic KPIs bit-identical to golden (93.4146% / 0.9333 / false-hit 0.0 /
   judge ECE 0.0012); module map and README layout updated. `real_bench.py` remains
   separate (it is a second CLI-level pipeline over external JSONL) and `report`
@@ -296,3 +302,24 @@ overhead budget cannot be attributed honestly.
   offline manifest/split tests. Still pending for M4: actual ≥250-case test-split
   runs with a real provider and B0–B5 arm ablations (all offline/synthetic headline
   numbers remain mechanism-only).
+- **2027-01-02 — Step-6 offline arm implementation + BFCL hardening.** Added
+  `ARM_PRESETS` B0–B5 and config fields `context_mode` (`none|placebo|flat_rag|ger`),
+  `context_enforce`, `ger_risk_gate`, `flat_rag_path`, `context_token_budget` (legacy
+  `ger_enforce` remains an OR alias; defaults preserve pre-arm behavior). Implemented
+  deterministic non-retrieved placebo template, isolated/redacted `FlatRAGStore` with
+  cosine top-k, and B5 risk gating that enriches only when calibrated ATP
+  `conformal_set_fail` contains `1` and abstains fail-closed when absent/uncalibrated.
+  Added `real_bench.run_arm_bench` (`--arms B0,...,B5`) which builds policies/ATP/GER/
+  flat-RAG artifacts from one baseline trace store and runs each arm on a fresh store
+  with per-arm KPI JSON + HTML report. Hardened `benchmarks/bfcl/aegis_bfcl.py`:
+  manifest schema/hash verification, overwrite refusal (`--force`), pre-import
+  `BFCL_PROJECT_ROOT` resolution, strict split-exact `evaluate --from-prereg --split`
+  with extra/missing ID rejection and per-category failure continuation, machine-
+  readable `aegis_score_summary.json`, stale-result quarantine before `--from-prereg`
+  or `--limit` runs, manifest/limit conflict rejection, category/collection validation,
+  preset/model-mapping validation, Qwen `reasoning_effort=none` parity for direct and
+  AEGIS handlers, and sanitized slugs. Added `tests/test_ablation_arms.py` and offline
+  BFCL tests. Evidence: suite **292 passed / 1 skipped** (293 collected), bench
+  deterministic headline bit-identical to golden (93.4146% / 0.9333 / false-hit 0.0 /
+  judge ECE 0.00117725; non-timing diffs 0), `make lint` clean, compileall clean.
+  Live BFCL test-split and live B0–B5 runs remain pending (no live results claimed).

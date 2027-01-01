@@ -5,7 +5,7 @@
 python3 -m venv .venv && source .venv/bin/activate
 make install-dev          # core + tests + gateway
 # or: make install-all    # + fast/embed/cache/graph extras (real Node2Vec, ST embeddings, etc.)
-make test                 # 275 tests (274 passed, 1 skipped), ~5s, fully offline
+make test                 # 293 tests (292 passed, 1 skipped), ~5s, fully offline
 ```
 
 ## Principles (please keep these)

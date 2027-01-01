@@ -60,6 +60,30 @@ _SECRET_RE = re.compile(
     r"|[0-9a-f]{32,})"                        # long hex blobs (keys/hashes)
 )
 MAX_LESSON_TOKENS = 96
+_PLACEBO_FILLER = (
+    "slot=control", "source=none", "cohort=placebo", "anchor=static",
+    "retrieval=disabled", "template=fixed", "prior=none", "evidence=none",
+)
+
+
+def placebo_lesson_text(max_tokens: int = MAX_LESSON_TOKENS) -> str:
+    """Deterministic, non-retrieved placeholder block (B2 placebo arm).
+
+    Emits exactly ``max_tokens`` whitespace-delimited tokens (matching the GER
+    block's cap/wrapper/placement) with zero dependence on stored traces or
+    the request. Used to rule out prompt-length / attention placebos.
+    """
+    budget = max(1, int(max_tokens))
+    base = [
+        "[AEGIS_EXPERIENCE]", "template=placebo", "a+=plan:continue",
+        "a-=plan:halt", "sup=0/0:0/0", "lcb=0.00",
+    ]
+    out = base[:budget]
+    i = 0
+    while len(out) < budget:
+        out.append(_PLACEBO_FILLER[i % len(_PLACEBO_FILLER)])
+        i += 1
+    return " ".join(out)
 
 
 def redact(text: str) -> str:
@@ -574,3 +598,279 @@ def build_experience_from_store(store, *, config=None, namespace: str = "default
     lessons = len(exp.lessons)
     return {"experience": exp, "admitted_traces": admitted,
             "lessons": lessons, "rejected": dict(rejected)}
+
+
+def _clip_excerpt_value(value, max_chars: int = 90) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        text = json.dumps(value, sort_keys=True, default=str)
+    else:
+        text = str(value)
+    text = redact(text)
+    # Neutralize embedded control markers/role headers and the block header
+    # itself so stored raw text cannot spoof a system/role turn.
+    text = text.replace("[AEGIS_EXPERIENCE]", "(experience)")
+    text = re.sub(r"[\[\]\r\n\t]+", " ", text)
+    text = re.sub(r"\b(system|developer|assistant|user|tool)\s*:", r"\1 ", text,
+                  flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_chars]
+
+
+def compile_flat_excerpt(spans: list, *,
+                         max_tokens: int = MAX_LESSON_TOKENS) -> str:
+    """Render a redacted raw trajectory excerpt <= ``max_tokens`` words."""
+    pieces: list[str] = []
+    for s in spans:
+        label = s.node_label()
+        parts = [label]
+        if getattr(s, "input", None) is not None:
+            clip = _clip_excerpt_value(s.input)
+            if clip:
+                parts.append("in=" + clip)
+        if getattr(s, "output", None) is not None:
+            clip = _clip_excerpt_value(s.output)
+            if clip:
+                parts.append("out=" + clip)
+        pieces.append(" ".join(parts))
+    body = " | ".join(pieces)
+    text = f"[AEGIS_EXPERIENCE] {body}" if body else "[AEGIS_EXPERIENCE]"
+    tokens = text.split()
+    if len(tokens) > int(max_tokens):
+        text = " ".join(tokens[:int(max_tokens)])
+    return text
+
+
+@dataclass
+class FlatRAGExcerpt:
+    """One redacted raw-trajectory excerpt for the flat-RAG baseline (B3)."""
+
+    excerpt_id: str
+    namespace: str
+    toolset_fingerprint: str
+    schema_version: int
+    source_task_id: str
+    completed_at: float
+    text: str
+    embedding: list[float] = field(default_factory=list)
+    source_task_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["source_task_ids"] = list(self.source_task_ids)
+        return d
+
+
+class FlatRAGStore:
+    """Flat cosine top-k retriever over raw redacted trajectory excerpts (B3).
+
+    Same causal/partition/source-task isolation as GER, but retrieval is plain
+    cosine over raw excerpts with no graph motifs or contrastive mining. This is
+    the ExpeL-style experiential-RAG control for Step-6 ablations.
+    """
+
+    def __init__(self, config=None, *, embedder=None, top_k: int = 3,
+                 min_similarity: float = 0.0,
+                 max_tokens: int = MAX_LESSON_TOKENS):
+        self.config = config
+        self.embedder = embedder or (get_embedder(config) if config is not None
+                                     else HashingEmbedder(dim=256))
+        self.dim = int(getattr(self.embedder, "dim", 256))
+        self.top_k = int(top_k)
+        self.min_similarity = float(min_similarity)
+        self.max_tokens = int(max_tokens)
+        self._entries: list[FlatRAGExcerpt] = []
+        self._matrix: Optional[np.ndarray] = None
+        self._matrix_stamp: Optional[tuple] = None
+        self.snapshot_sha256: str = hashlib.sha256(b"[]").hexdigest()
+
+    @property
+    def entries(self) -> list[FlatRAGExcerpt]:
+        return list(self._entries)
+
+    def _add(self, entry: FlatRAGExcerpt) -> None:
+        self._entries = [e for e in self._entries
+                         if e.excerpt_id != entry.excerpt_id]
+        self._entries.append(entry)
+        self._matrix = None
+        self._matrix_stamp = None
+
+    def _refresh_snapshot(self) -> None:
+        canonical = sorted(e.excerpt_id for e in self._entries)
+        self.snapshot_sha256 = hashlib.sha256(
+            json.dumps(canonical, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    def _embedding_matrix(self) -> np.ndarray:
+        stamp = tuple((e.excerpt_id, id(e)) for e in self._entries)
+        if self._matrix is not None and self._matrix_stamp == stamp:
+            return self._matrix
+        if not self._entries:
+            self._matrix = np.zeros((0, self.dim), dtype=float)
+        else:
+            self._matrix = np.vstack([
+                np.asarray(e.embedding, dtype=float).reshape(-1)
+                for e in self._entries
+            ])
+        self._matrix_stamp = stamp
+        return self._matrix
+
+    def query(self, prefix_spans: list, request_text: str, *,
+              namespace: str = "default", toolset_fingerprint: str = "",
+              schema_version: int = SCHEMA_VERSION, t: Optional[float] = None,
+              source_task_id: str = "", top_k: Optional[int] = None
+              ) -> list[FlatRAGExcerpt]:
+        """Deterministic cosine top-k with causal/partition/task isolation."""
+        try:
+            now = float(t if t is not None else time.time())
+            eligible = [
+                e for e in self._entries
+                if e.namespace == namespace
+                and e.toolset_fingerprint == toolset_fingerprint
+                and e.schema_version == int(schema_version)
+                and e.completed_at < now
+                and e.source_task_id != source_task_id
+                and source_task_id not in (e.source_task_ids or ())
+            ]
+            if not eligible:
+                return []
+            prefix_spans = list(prefix_spans or [])
+            labels = [s.node_label() for s in prefix_spans]
+            query_text = " ".join(labels) if labels else (request_text or "")
+            q = np.asarray(self.embedder.embed(query_text), dtype=float).reshape(-1)
+            if q.shape[0] != self.dim:
+                return []
+            qn = float(np.linalg.norm(q))
+            if qn == 0.0:
+                return []
+            full = self._embedding_matrix()
+            if full.shape[1] != self.dim:
+                return []
+            pos = {id(e): i for i, e in enumerate(self._entries)}
+            mat = full[[pos[id(e)] for e in eligible]]
+            norms = np.linalg.norm(mat, axis=1)
+            sims = (mat @ q) / (np.where(norms == 0.0, 1.0, norms) * qn)
+            ranked = sorted(
+                zip(sims.tolist(), eligible),
+                key=lambda pair: (-float(pair[0]), pair[1].excerpt_id),
+            )
+            k = int(top_k if top_k is not None else self.top_k)
+            out: list[FlatRAGExcerpt] = []
+            for sim, entry in ranked:
+                if sim < self.min_similarity:
+                    continue
+                out.append(entry)
+                if len(out) >= k:
+                    break
+            return out
+        except Exception:
+            return []  # fail closed: retrieval never mutates prompts on error
+
+    def save(self, path: str) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        payload = {
+            "snapshot_sha256": self.snapshot_sha256,
+            "embedder_dim": self.dim,
+            "excerpts": [e.to_dict() for e in self._entries],
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+
+    @classmethod
+    def load(cls, path: str, config=None, embedder=None) -> "FlatRAGStore":
+        with open(path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        obj = cls(config, embedder=embedder)
+        for d in payload.get("excerpts", []):
+            obj._entries.append(FlatRAGExcerpt(
+                excerpt_id=str(d["excerpt_id"]),
+                namespace=str(d["namespace"]),
+                toolset_fingerprint=str(d["toolset_fingerprint"]),
+                schema_version=int(d["schema_version"]),
+                source_task_id=str(d.get("source_task_id", "")),
+                completed_at=float(d.get("completed_at", 0.0)),
+                text=str(d.get("text", "")),
+                embedding=list(d.get("embedding", [])),
+                source_task_ids=tuple(d.get("source_task_ids", ())),
+            ))
+        obj.snapshot_sha256 = str(payload.get("snapshot_sha256", ""))
+        obj._matrix = None
+        obj._matrix_stamp = None
+        return obj
+
+
+def build_flat_rag_from_store(store, *, config=None, namespace: str = "default",
+                              max_per_session: int = 25,
+                              max_per_user: int = 25) -> dict:
+    """Build a B3 flat-RAG index from admitted completed traces.
+
+    Admission mirrors GER: terminal trace with verified outcome, zero security
+    flags, baseline ``previously_enriched == False``, tool-name schema,
+    probation exclusion, and per-session/per-user caps. Only successful traces
+    contribute (positive raw exemplars); ``Trace.meta`` is never read.
+    """
+    frag = FlatRAGStore(config)
+    traces = list(store.all_traces())
+    traces.sort(key=lambda t: (t.ended_at or t.started_at, t.trace_id))
+    admitted = 0
+    rejected: dict[str, int] = {}
+    ingested_sessions: dict[str, int] = {}
+    ingested_users: dict[str, int] = {}
+
+    def _reject(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    for trace in traces:
+        spans = store.spans_for(trace.trace_id)
+        if trace.ended_at is None:
+            _reject("not_terminal"); continue
+        if trace.outcome != OUTCOME_OK:
+            _reject("unverified_outcome"); continue
+        flags = {f for s in spans for f in (s.flags or [])}
+        if flags & SECURITY_FLAGS or any("inject" in f.lower() for f in flags):
+            _reject("security_flag"); continue
+        if ExperienceStore._previously_enriched(store, spans):
+            _reject("previously_enriched"); continue
+        if not ExperienceStore._valid_tool_names(spans):
+            _reject("tool_name_schema"); continue
+        try:
+            from .policy import agent_tier_for_store
+            tier = agent_tier_for_store(
+                store, getattr(trace, "agent_id", ""),
+                before=trace.ended_at,
+            ).tier
+        except Exception:
+            tier = "probation"
+        if tier == "probation":
+            _reject("agent_probation"); continue
+        s_cap_key = f"{namespace}|{trace.session_id}"
+        u_cap_key = f"{namespace}|{trace.agent_id}"
+        if ingested_sessions.get(s_cap_key, 0) >= int(max_per_session):
+            _reject("session_cap"); continue
+        if ingested_users.get(u_cap_key, 0) >= int(max_per_user):
+            _reject("user_cap"); continue
+        ingested_sessions[s_cap_key] = ingested_sessions.get(s_cap_key, 0) + 1
+        ingested_users[u_cap_key] = ingested_users.get(u_cap_key, 0) + 1
+        if not spans:
+            _reject("no_spans"); continue
+        text = compile_flat_excerpt(spans, max_tokens=frag.max_tokens)
+        fingerprint = ExperienceStore._toolset_for(spans[0])
+        schema_version = int(getattr(trace, "schema_version", SCHEMA_VERSION)
+                             or SCHEMA_VERSION)
+        excerpt_id = hashlib.sha256(
+            json.dumps([namespace, trace.trace_id, text], sort_keys=True).encode()
+        ).hexdigest()[:16]
+        embedding = [float(x) for x in np.asarray(
+            frag.embedder.embed(text), dtype=float).reshape(-1)]
+        frag._add(FlatRAGExcerpt(
+            excerpt_id=excerpt_id, namespace=namespace,
+            toolset_fingerprint=fingerprint, schema_version=schema_version,
+            source_task_id=trace.trace_id,
+            completed_at=float(trace.ended_at), text=text,
+            embedding=embedding, source_task_ids=(trace.trace_id,),
+        ))
+        admitted += 1
+    frag._refresh_snapshot()
+    return {"flat_rag": frag, "admitted_traces": admitted,
+            "excerpts": len(frag.entries), "rejected": rejected}

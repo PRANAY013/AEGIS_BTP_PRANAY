@@ -22,11 +22,32 @@ All notable changes to AEGIS are documented here. Format loosely follows
   multi-category lists, supports `--from-prereg --split`, and has an offline
   `prereg` generator producing per-category group-disjoint 40/20/40 splits with
   a canonical SHA-256; committed `benchmarks/bfcl/prereg_bfcl_v3.json` (test
-  split 725 cases across 4 single-turn + 4 multi-turn categories, SHA-256
-  `1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`).
+  split 725 cases across 4 single-turn + 4 multi-turn Python non-live categories,
+  SHA-256 `1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`;
+  excludes `irrelevance`, `java`, `javascript`, and `live_*`, and splits are
+  ~40/20/40 by group count so case fractions can skew).
+- **Step-6 ablation arms + offline harness:** `ARM_PRESETS` B0–B5 and config
+  fields `context_mode` (`none|placebo|flat_rag|ger`), `context_enforce`,
+  `ger_risk_gate`, `flat_rag_path`, `context_token_budget` (defaults preserve
+  pre-Step-6 behavior; legacy `ger_enforce` is ORed with `context_enforce`).
+  Deterministic token-capped non-retrieved placebo block, isolated/redacted
+  `FlatRAGStore` with cosine top-k, B5 calibrated ATP failure-risk gate (enrich
+  only when `conformal_set_fail` contains `1`; fail-closed when missing or
+  uncalibrated), `LargeOnlyRouter`, and `real_bench.run_arm_bench` / `--arms`
+  writing per-arm KPIs/HTML plus fresh-store artifacts built from a baseline
+  trace store.
+- **BFCL adapter hardening:** manifest schema/hash/partition verification;
+  `prereg` overwrite refusal (`--force`); `BFCL_PROJECT_ROOT` resolved and
+  created before any `bfcl_eval` import; stale-result quarantine for
+  manifest/limit runs; `--from-prereg`/`--limit` conflict rejection; exact
+  split-ID evaluation (extra/missing/duplicate rejection, per-category failure
+  continuation) with `aegis_score_summary.json`; model-preset/ID-mapping
+  validation; sanitized slugs; Qwen `reasoning_effort="none"` parity for direct
+  and AEGIS handlers.
 - **Tests:** `tests/test_reputation.py`, `tests/test_bfcl_adapter.py` (split +
-  manifest integrity) plus gateway/HTTP/compiler/experience/cache regressions;
-  suite is **275 tests (274 passed, 1 skipped)** fully offline.
+  manifest integrity + hardening) and `tests/test_ablation_arms.py` (B0–B5/context
+  arms) plus gateway/HTTP/compiler/experience/cache regressions; suite is
+  **293 tests (292 passed, 1 skipped)** fully offline.
 
 ### Changed
 - **Architecture consolidation 31 → 19 files (18 modules + `__init__.py`):** removed
@@ -52,12 +73,19 @@ All notable changes to AEGIS are documented here. Format loosely follows
   `(agent_id, ended_at)` index, and gateway latency samples are bounded.
 - Removed test-only CLI aliases and duplicate helpers; de-flaked wall-clock tests
   while preserving deterministic zero-budget semantics.
+- `pyproject.toml` pytest `pythonpath = ["."]` so bare `pytest` resolves `aegis`.
+- Docs/config synced to implementation: `aegis.toml` comment, `Makefile` compile
+  target covers `benchmarks/bfcl/aegis_bfcl.py`, README/API/ARCHITECTURE/
+  EXECUTION_PLAN/AGENT_AND_BFCL/ROADMAP/STATUS_AUDIT/REPORT/DESIGN refreshed
+  (HTTP endpoints, config/env tables, BFCL manifest scope/skew, Step-6 arms).
+  Legacy v1 false-hit 0.33 / 5 ms claims in `docs/REPORT.md` explicitly labelled
+  superseded; no live BFCL or live arm results claimed.
 
 ## [0.1.0] — 2026-07-31
 
 Initial complete release. Local-first agent-efficiency platform; runs fully
 offline on the deterministic MockProvider. (Historical: 22 modules, ~4,000 LOC,
-137 tests at release; current tree is 19 files / 275 tests — see Unreleased.)
+137 tests at release; current tree is 19 files / 293 tests — see Unreleased.)
 
 ### Added
 - **M0 Mock Agent + Workload** — deterministic ReAct agent; Tier-A planted

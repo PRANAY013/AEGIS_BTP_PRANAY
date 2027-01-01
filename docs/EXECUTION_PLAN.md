@@ -96,45 +96,111 @@ measurable gate; a step is only checked off when its gate passes on the repo.
       wall-clock assertions).
 - [x] Docs/counts/changelog refreshed; bench deterministic KPIs unchanged
       (93.4146% / 0.9333 / false-hit 0.0 / judge ECE 0.00117725).
-- Gate: ✅ offline suite green (274 passed / 1 skipped), compileall clean, bench
+- Gate: ✅ offline suite green at that checkpoint (now 292 passed / 1 skipped), compileall clean, bench
   deterministic non-timing diffs = 0.
 
 ## Step 5 · M4 — Real benchmark split + baselines
 - [x] Expand BFCL v3 adapter to multi-turn categories; group-disjoint
       train/cal/test (n_test ≥ 250); commit `prereg_sha256` before final test.
-      — `aegis_bfcl.py` accepts comma-separated categories for generate/evaluate,
-      supports `--from-prereg --split`, and has an offline `prereg` command.
-      Committed `benchmarks/bfcl/prereg_bfcl_v3.json` (1800 cases across
-      `simple`, `parallel`, `multiple`, `parallel_multiple`,
-      `multi_turn_base`, `multi_turn_miss_func`, `multi_turn_miss_param`,
-      `multi_turn_long_context`; splits 690/385/725; `prereg_sha256 =
+      — `aegis_bfcl.py` accepts comma-separated categories and BFCL collection
+      names, supports `--from-prereg --split` on generate/evaluate, and has an
+      offline `prereg` command. Committed `benchmarks/bfcl/prereg_bfcl_v3.json`
+      (1800 cases across 8 Python non-live categories: `simple`, `parallel`,
+      `multiple`, `parallel_multiple`, `multi_turn_base`,
+      `multi_turn_miss_func`, `multi_turn_miss_param`, `multi_turn_long_context`;
+      splits 690/385/725; `prereg_sha256 =
       1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`).
-      Covered by offline tests in `tests/test_bfcl_adapter.py`.
+      **Scope/exclusions:** excludes `irrelevance`, `java`, `javascript`, and all
+      `live_*` categories (Python non-live function calling only). Splits target
+      ~40/20/40 **by group count**, not case count, so case fractions can skew
+      (e.g. `multi_turn_miss_func` 61/46/93 = ~30.5%/23%/46.5%); report per-category
+      counts.
+- [x] Harden BFCL adapter and cover offline: manifest schema/hash/partition
+      verification; `prereg --force` overwrite refusal; resolve
+      `BFCL_PROJECT_ROOT` before any `bfcl_eval` import; generate/evaluate
+      `--preset` + model-ID mapping validation; Qwen `reasoning_effort="none"`
+      parity for direct and AEGIS; sanitized slugs; stale result quarantine;
+      `--limit`/`--from-prereg` conflict rejection; exact split-ID scoring
+      (reject extra/merged or missing IDs; continue other categories on one
+      failure); machine-readable `aegis_score_summary.json`. Covered by
+      group-disjoint/regeneration, manifest tamper, CLI overwrite/category/conflict,
+      split-exact evaluation, path-isolation, preset/handler-parity tests in
+      `tests/test_bfcl_adapter.py`.
 - [ ] Run the committed test split (725 cases) for B0 direct and B1 AEGIS-v1
-      with ≥ 10 seeds; decide provider capacity (throttled hosted vs. small
-      local model) before the full grid. Provider capacity is the gating
+      with **multiple seeds** (see protocol gap below); decide provider capacity
+      (throttled hosted vs. small local model) before the full grid. Provider capacity is the gating
       external dependency; use `--from-prereg benchmarks/bfcl/prereg_bfcl_v3.json
-      --split test`.
-- Gate: reproducible scripts + artifact provenance.
+      --split test`. **Protocol gap:** the manifest `seed` (42) is only the split
+      seed; `generate` currently has no per-run sampling `--seed` flag
+      (`--temperature` defaults to 0.001), so "≥10 seeds" must be implemented
+      (e.g. per-run temperature/seed policy) without changing the fixed manifest
+      hash and recorded honestly before claiming multi-seed evidence.
+- Gate: reproducible scripts + artifact provenance. (Live run not yet executed;
+  offline adapter/hardening gate passes.)
 
 ### Step 5 runbook (ready to execute when provider capacity is available)
-1. Start the AEGIS gateway against the chosen OpenAI-compatible backend.
-2. Generate direct + AEGIS arms with
-   `python benchmarks/bfcl/aegis_bfcl.py generate --model <id> --from-prereg
-   benchmarks/bfcl/prereg_bfcl_v3.json --split test --allow-overwrite`
-   (separate `BFCL_PROJECT_ROOT` per arm/seed).
-3. Score each category with `evaluate --from-prereg ...`; record the manifest's
-   `prereg_sha256`, model, seed, and per-category n/accuracy in artifacts.
-4. Do not rewrite the manifest/hash or touch the test split for tuning; tune only
-   on `train`/`cal`.
+1. Configure `.env`/`aegis.toml` for the target backend (repo `.env` already has
+   Groq `AEGIS_PROVIDER=openai`, `AEGIS_BASE_URL=https://api.groq.com/openai/v1`,
+   `AEGIS_API_KEY`, `AEGIS_SMALL_MODEL=openai/gpt-oss-20b`,
+   `AEGIS_LARGE_MODEL=openai/gpt-oss-120b`; never print keys). Start the gateway
+   in one terminal:
+   `python3 -m aegis.cli --config aegis.toml gateway --host 127.0.0.1 --port 8080`
+   and verify `curl -s http://127.0.0.1:8080/health`.
+2. Register/inspect BFCL IDs in the isolated venv:
+   `benchmarks/bfcl/.venv/bin/python benchmarks/bfcl/aegis_bfcl.py register
+   --model openai/gpt-oss-120b` (or `--preset qwen`) → prints
+   `groq-openai-gpt-oss-120b-direct-FC` and `groq-openai-gpt-oss-120b-aegis-FC`.
+   Direct uses `GROQ_*`/`AEGIS_BASE_URL`/`AEGIS_API_KEY`; AEGIS uses only
+   `AEGIS_BFCL_BASE_URL=http://127.0.0.1:8080/v1` (plus optional
+   `AEGIS_GATEWAY_API_KEY`) so it cannot bypass the gateway.
+3. Use a separate absolute `BFCL_PROJECT_ROOT` per arm/seed (e.g.
+   `"$PWD/artifacts/bfcl/test_gptoss_direct"` / `"..._aegis"`). Generate with
+   `benchmarks/bfcl/.venv/bin/python benchmarks/bfcl/aegis_bfcl.py generate
+   --model <registered-id> --from-prereg benchmarks/bfcl/prereg_bfcl_v3.json
+   --split test --allow-overwrite` (stale result files for affected categories
+   are quarantined automatically; `--limit` cannot be combined with
+   `--from-prereg`).
+4. Score with `... evaluate --model <registered-id> --from-prereg
+   benchmarks/bfcl/prereg_bfcl_v3.json --split test`; inspect
+   `$BFCL_PROJECT_ROOT/score/<model>/aegis_score_summary.json` for manifest
+   hash, model/API model, split, seed, expected/scored counts, and per-category
+   accuracy/errors. Record provenance with the manifest's `prereg_sha256`,
+   model, split, temperature, and counts in artifacts; if a category is missing,
+   rerun it rather than scoring merged rows.
+5. Do not rewrite the manifest/hash (the adapter validates it and refuses
+   overwrite without `--force`) or touch the test split for tuning; tune only on
+   `train`/`cal`.
 
 ## Step 6 · M4 — Full ablation + paper artifacts
-- [ ] B2 placebo, B3 flat RAG, B4 GER, B5 full cognitive AEGIS.
-- [ ] Paired trace-clustered bootstrap + Holm–Bonferroni; Pareto plots; rewrite
+- [x] Implement B0–B5 arms and offline harness:
+      - **B0** baseline: `default_cache_mode="off"`, `router="large_only"`,
+        `context_mode="none"`, no policy enforcement (fresh store).
+      - **B1** cache + heuristic router, no context, policy enforced.
+      - **B2** `router="atp_conformal"`, `context_mode="placebo"`,
+        `context_enforce=True` (deterministic fixed 96-word non-retrieved block).
+      - **B3** same router, `context_mode="flat_rag"` (redacted raw trajectory
+        excerpts, cosine top-k, isolation/redaction, `flat_rag_path`).
+      - **B4** same router, `context_mode="ger"` (GER lessons, `experience_path`).
+      - **B5** B4 plus `ger_risk_gate=True`: enrich only when calibrated ATP
+        prediction `conformal_set_fail` contains `1`; abstain fail-closed if
+        predictor missing/uncalibrated.
+      Config fields: `context_mode`, `context_enforce` (ORed with legacy
+      `ger_enforce`), `ger_risk_gate`, `flat_rag_path`, `context_token_budget`;
+      presets in `aegis.config.ARM_PRESETS` / `apply_arm_preset`. Defaults remain
+      pre-Step-6 (`context_mode="ger"`, `context_enforce=False`,
+      `ger_risk_gate=False`). `real_bench.run_arm_bench` (CLI `real_bench --arms
+      B0,...,B5`) builds policies/ATP/GER/flat-RAG artifacts from one baseline
+      trace store and runs each arm on a fresh store with per-arm KPI JSON +
+      HTML report; offline tests in `tests/test_ablation_arms.py`. **Caveat:**
+      offline arm harness artifacts are mechanism checks (trained from the same
+      offline trace set); for live BFCL use only `train`/`cal` artifacts, never
+      the held-out test split.
+- [ ] Run the live B0–B5 grid on held-out data; compute paired trace-clustered
+      bootstrap CIs + Holm–Bonferroni across arms/KPIs; Pareto plots; rewrite
       `docs/RESULTS.md` and `artifacts/kpis.json` with real numbers.
 - Gate: complete tables/CI + reproducible scripts. (Offline synthetic headline
   numbers stay labelled MockProvider mechanism results until this gate passes;
-  arms B2–B5 need implementations/harness wiring before the grid can run.)
+  arms B2–B5 are implemented and offline-tested, but live arm results remain.)
 
 ## Explicitly deferred
 Langfuse/telemetry servers, agent frameworks, SWE-bench Docker, prefix-GRU,

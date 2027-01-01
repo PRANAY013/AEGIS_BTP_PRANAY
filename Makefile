@@ -65,7 +65,7 @@ report:  ## Re-render the HTML dashboard from artifacts/kpis.json
 	$(PY) -m aegis.cli report --kpis artifacts/kpis.json --out artifacts/report.html
 
 lint:  ## Byte-compile every module (fast sanity check)
-	$(PY) -m compileall -q aegis dashboard
+	$(PY) -m compileall -q aegis tests scripts benchmarks/bfcl/aegis_bfcl.py
 
 clean:  ## Remove caches, build outputs, and run artifacts
 	rm -rf artifacts *.sqlite .pytest_cache **/__pycache__ *.egg-info build dist

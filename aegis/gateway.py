@@ -45,7 +45,12 @@ from .policy import (
     agent_tier_for_store, evaluate_agent_tier,
 )
 from .predictor import TrajectoryPredictor
-from .experience import MAX_LESSON_TOKENS, ExperienceStore
+from .experience import (
+    MAX_LESSON_TOKENS,
+    ExperienceStore,
+    FlatRAGStore,
+    placebo_lesson_text,
+)
 from .providers import (
     ChatRequest,
     ChatResponse,
@@ -117,14 +122,16 @@ def _hit_copy(resp: ChatResponse, overhead_ms: float) -> ChatResponse:
     )
 
 
-def _enriched_call(req, messages, lesson_ids, texts, namespace, agent_id):
-    """Build (call_messages, exact_key, scope) for a GER-enforced request.
+def _enriched_call(req, messages, lesson_ids, texts, namespace, agent_id,
+                   max_tokens: int = MAX_LESSON_TOKENS):
+    """Build (call_messages, exact_key, scope) for a context-enforced request.
 
-    The lesson block is appended as a system message and the cache identity
-    is computed over the ENRICHED request, so different lesson sets isolate
-    to different keys while the recorded span fingerprint stays
-    pre-enrichment.
+    The lesson/context block is appended as a system message and the cache
+    identity is computed over the ENRICHED request, so different lesson/context
+    sets isolate to different keys while the recorded span fingerprint stays
+    pre-enrichment. Shared by all ablation context arms (B2-B5).
     """
+    max_tokens = max(1, int(max_tokens))
     lines: list[str] = []
     used_tokens = 0
     for lid, txt in zip(lesson_ids, texts):
@@ -134,11 +141,11 @@ def _enriched_call(req, messages, lesson_ids, texts, namespace, agent_id):
         else:
             line = f"[AEGIS_EXPERIENCE] id={lid} {txt}"
         n_tok = len(line.split())
-        if used_tokens + n_tok > MAX_LESSON_TOKENS:
+        if used_tokens + n_tok > max_tokens:
             if lines:
                 break
             # Never emit an oversized first line: truncate to the budget.
-            line = " ".join(line.split()[:MAX_LESSON_TOKENS])
+            line = " ".join(line.split()[:max_tokens])
             n_tok = len(line.split())
         lines.append(line)
         used_tokens += n_tok
@@ -198,6 +205,31 @@ class Gateway:
                 logger.warning("GER artifact %s failed to load; coaching disabled",
                                exp_path, exc_info=True)
                 self.experience = None
+        # Ablation context arms (Step 6): none | placebo | flat_rag | ger.
+        self.context_mode = str(getattr(config, "context_mode", "ger") or "ger")
+        if self.context_mode not in ("none", "placebo", "flat_rag", "ger"):
+            raise ValueError(
+                "unknown context_mode {!r}: supported values are 'none', "
+                "'placebo', 'flat_rag', 'ger'".format(self.context_mode))
+        self.context_enforce = bool(
+            getattr(config, "context_enforce", False)
+            or getattr(config, "ger_enforce", False)
+        )
+        self.ger_risk_gate = bool(getattr(config, "ger_risk_gate", False))
+        try:
+            self.context_token_budget = max(
+                1, int(getattr(config, "context_token_budget", MAX_LESSON_TOKENS)))
+        except (TypeError, ValueError):
+            self.context_token_budget = MAX_LESSON_TOKENS
+        self.flat_rag: Optional[FlatRAGStore] = None
+        flat_path = getattr(config, "flat_rag_path", "")
+        if flat_path:
+            try:
+                self.flat_rag = FlatRAGStore.load(flat_path, config, self.embedder)
+            except Exception:
+                logger.warning("Flat-RAG artifact %s failed to load; retrieval disabled",
+                               flat_path, exc_info=True)
+                self.flat_rag = None
 
         self.verifier = HeuristicVerifier()
         self.exact_cache = ExactCache(config)
@@ -276,6 +308,53 @@ class Gateway:
 
     def _elapsed_ms(self, t0: float) -> float:
         return (time.perf_counter() - t0) * 1000.0
+
+    def _has_context_source(self, mode: str) -> bool:
+        if mode == "placebo":
+            return True
+        if mode == "flat_rag":
+            return self.flat_rag is not None
+        if mode == "ger":
+            return self.experience is not None
+        return False
+
+    def _query_context(self, mode: str, prefix_spans: list, stext: str,
+                       tools: list, trace_id: str) -> tuple[list[str], list[str]]:
+        if mode == "placebo":
+            return (["placebo:0"],
+                    [placebo_lesson_text(self.context_token_budget)])
+        namespace = getattr(self.config, "namespace", "default")
+        if mode == "flat_rag":
+            if self.flat_rag is None:
+                return [], []
+            items = self.flat_rag.query(
+                prefix_spans, stext, namespace=namespace,
+                toolset_fingerprint=toolset_fingerprint(tools),
+                schema_version=SCHEMA_VERSION, t=time.time(),
+                source_task_id=trace_id)
+            return ([f"flat:{e.excerpt_id}" for e in items],
+                    [e.text for e in items])
+        if mode == "ger":
+            if self.experience is None:
+                return [], []
+            lessons = self.experience.query(
+                prefix_spans, stext, namespace=namespace,
+                toolset_fingerprint=toolset_fingerprint(tools),
+                schema_version=SCHEMA_VERSION, t=time.time(),
+                source_task_id=trace_id)
+            pairs = self.experience.compile_lesson_pairs(lessons)
+            return [lid for lid, _txt in pairs], [txt for _lid, txt in pairs]
+        return [], []
+
+    def _risk_gate_allows(self, prediction) -> bool:
+        """B5 gate: enrich only on a calibrated ATP failure-risk set."""
+        if not getattr(self, "ger_risk_gate", False):
+            return True
+        return bool(
+            prediction is not None
+            and getattr(prediction, "calibrated", False)
+            and 1 in tuple(getattr(prediction, "conformal_set_fail", ()) or ())
+        )
 
     def _chat_impl(self, messages, *, trace_id, session_id, agent_id,
                    requested_model, parent_id, cache_mode, tools, tool_choice,
@@ -362,39 +441,96 @@ class Gateway:
         atp_conformal_set: Optional[list] = None
         cognitive_ms = self._elapsed_ms(t0)
 
-        # 2b) GER-enforced mode: query lessons BEFORE cache lookup so the
-        # lookup key is the enriched key the response will be stored under.
-        # (Previously lookup used the pre-enrichment key while storing under
-        # the enriched key, so enforced mode could never hit.) Shadow mode
-        # (default) is unchanged: keys stay pre-enrichment, GER runs on miss.
-        lookup_ekey, lookup_scope = ekey, scope
-        ger_precomputed = False
+        # ATP prediction is computed lazily once and reused by the B5 risk gate
+        # (pre-lookup) and the miss-path router decision, so gating never pays
+        # for a second predictor inference.
         prefix_spans = None
-        if (getattr(self.config, "ger_enforce", False)
-                and self.experience is not None and not punished
+        atp_decision = None
+        atp_prediction = None
+
+        def _prefix_spans():
+            nonlocal prefix_spans
+            if prefix_spans is None:
+                prefix_spans = (
+                    self.store.spans_for(trace_id)
+                    if hasattr(self.store, "spans_for") else []
+                )
+            return prefix_spans
+
+        def _ensure_prediction():
+            nonlocal atp_decision, atp_prediction, atp_risk_score
+            nonlocal atp_small_prob, atp_conformal_set
+            if atp_decision is not None:
+                return atp_decision
+            router_decide = getattr(self.router, "decide", None)
+            if not callable(router_decide):
+                atp_decision = (ROUTE_LARGE, None)
+                return atp_decision
+            predictor = getattr(self.router, "predictor", None)
+            calibrated = bool(
+                predictor is not None
+                and getattr(predictor, "calibrated", False)
+            )
+            t_atp = time.perf_counter()
+            try:
+                decided_route, pred = router_decide(
+                    _prefix_spans(), stext, tools, request_embedding=embedding)
+            except TypeError:
+                decided_route, pred = router_decide(
+                    _prefix_spans(), stext, tools)
+            elapsed_atp = (time.perf_counter() - t_atp) * 1000.0
+            if (calibrated and pred is not None
+                    and getattr(pred, "calibrated", False)):
+                stages["atp_ms"] = elapsed_atp
+                atp_risk_score = float(pred.risk_score)
+                atp_small_prob = float(pred.p_small)
+                atp_conformal_set = list(pred.conformal_set_small)
+            else:
+                # Fail-closed router: record the conformal abstention only;
+                # never fabricate calibrated probabilities/timings.
+                stages["route_ms"] = elapsed_atp
+                atp_conformal_set = (list(pred.conformal_set_small)
+                                     if pred is not None else None)
+            atp_prediction = pred
+            atp_decision = (decided_route, pred)
+            return atp_decision
+
+        # 2b) Context-enforced mode (GER / flat-RAG / placebo; B2-B5): decide
+        # injection BEFORE cache lookup so the lookup key is the enriched key
+        # the response will be stored under. Shadow mode (default) is unchanged:
+        # keys stay pre-enrichment and context runs on miss. B5 additionally
+        # gates GER on a calibrated ATP failure-risk set and fails closed when
+        # the predictor is missing/uncalibrated.
+        lookup_ekey, lookup_scope = ekey, scope
+        context_precomputed = False
+        context_mode = getattr(self, "context_mode", "ger")
+        context_enforce = getattr(self, "context_enforce", False)
+        if (context_enforce and context_mode != "none" and not punished
                 and mode in ("exact", "semantic")
                 and self._elapsed_ms(t0) <= budget_ms):
-            prefix_spans = (
-                self.store.spans_for(trace_id) if hasattr(self.store, "spans_for") else []
-            )
-            t_ger = time.perf_counter()
-            lessons = self.experience.query(
-                prefix_spans, stext,
-                namespace=getattr(self.config, "namespace", "default"),
-                toolset_fingerprint=toolset_fingerprint(tools),
-                schema_version=SCHEMA_VERSION,
-                t=time.time(), source_task_id=trace_id,
-            )
-            ger_pairs = self.experience.compile_lesson_pairs(lessons)
-            ger_lesson_ids = [lid for lid, _txt in ger_pairs]
-            ger_lesson_texts = [txt for _lid, txt in ger_pairs]
-            stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
-            ger_precomputed = True
-            if ger_lesson_texts:
-                _, lookup_ekey, lookup_scope = _enriched_call(
-                    req, messages, ger_lesson_ids, ger_lesson_texts,
-                    namespace, agent_id,
-                )
+            allow_context = True
+            if self.ger_risk_gate:
+                if callable(getattr(self.router, "decide", None)):
+                    if embedding is None:
+                        _embed()
+                    if self._elapsed_ms(t0) <= budget_ms:
+                        _ensure_prediction()
+                    else:
+                        budget_exceeded = True
+                allow_context = (not budget_exceeded
+                                 and self._risk_gate_allows(atp_prediction))
+            if allow_context and self._has_context_source(context_mode):
+                t_ger = time.perf_counter()
+                ger_lesson_ids, ger_lesson_texts = self._query_context(
+                    context_mode, _prefix_spans(), stext, tools, trace_id)
+                stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
+                if ger_lesson_texts:
+                    _, lookup_ekey, lookup_scope = _enriched_call(
+                        req, messages, ger_lesson_ids, ger_lesson_texts,
+                        namespace, agent_id,
+                        max_tokens=self.context_token_budget,
+                    )
+            context_precomputed = True
 
         # 3) exact cache (always safe) — consulted for exact/semantic modes.
         if mode in ("exact", "semantic"):
@@ -449,37 +585,14 @@ class Gateway:
             if self._elapsed_ms(t0) > budget_ms:
                 budget_exceeded = True
             # ATP uses ONLY the causal prefix already stored for this trace
-            # (already fetched above when GER-enforce pre-lookup ran).
-            if prefix_spans is None:
-                prefix_spans = (
-                    self.store.spans_for(trace_id) if hasattr(self.store, "spans_for") else []
-                )
+            # (already fetched above when context-enforce pre-lookup ran).
+            _prefix_spans()
             router_decide = getattr(self.router, "decide", None)
             if punished:
                 # Quarantined agent: no down-routing and no ATP/GER benefits.
                 route = ROUTE_LARGE
             elif not budget_exceeded and callable(router_decide):
-                predictor = getattr(self.router, "predictor", None)
-                calibrated = bool(
-                    predictor is not None and getattr(predictor, "calibrated", False)
-                )
-                t_atp = time.perf_counter()
-                try:
-                    route, atp_prediction = router_decide(
-                        prefix_spans, stext, tools, request_embedding=embedding)
-                except TypeError:
-                    route, atp_prediction = router_decide(prefix_spans, stext, tools)
-                elapsed_atp = (time.perf_counter() - t_atp) * 1000.0
-                if calibrated and getattr(atp_prediction, "calibrated", False):
-                    stages["atp_ms"] = elapsed_atp
-                    atp_risk_score = float(atp_prediction.risk_score)
-                    atp_small_prob = float(atp_prediction.p_small)
-                    atp_conformal_set = list(atp_prediction.conformal_set_small)
-                else:
-                    # Fail-closed router: record the conformal abstention only;
-                    # never fabricate calibrated probabilities/timings.
-                    stages["route_ms"] = elapsed_atp
-                    atp_conformal_set = list(atp_prediction.conformal_set_small)
+                route, atp_prediction = _ensure_prediction()
             elif not budget_exceeded:
                 t_stage = time.perf_counter()
                 route, _conf = self.router.route(req)
@@ -489,42 +602,43 @@ class Gateway:
             elif force_small and not punished:
                 route = ROUTE_SMALL
 
-            # GER: fail-closed, causal, shadow by default. Optional GER only
-            # runs on misses (never mutating cache-hit paths) and is gated by
-            # calibrated ATP failure risk when available.
-            ger_wanted = bool(self.experience is not None and not punished)
-            if ger_precomputed:
-                # Enforced-mode lessons already queried pre-lookup (they
-                # define the cache key); never re-decide them here.
-                ger_wanted = False
-            elif (ger_wanted and atp_prediction is not None
-                    and getattr(atp_prediction, "calibrated", False)
-                    and 1 not in atp_prediction.conformal_set_fail):
-                ger_wanted = False
-            if ger_wanted and self._elapsed_ms(t0) <= budget_ms:
+            # Context arms (GER / flat-RAG / placebo): fail-closed, causal,
+            # shadow by default when not enforced. B5's calibrated ATP risk gate
+            # applies here for shadow/non-precomputed paths too (abstain on
+            # missing/uncalibrated predictor or failure risk not in the set).
+            context_wanted = bool(
+                context_mode != "none" and not punished
+                and self._has_context_source(context_mode)
+            )
+            if context_precomputed:
+                # Enforced-mode context already decided/queried pre-lookup (it
+                # defines the cache key); never re-decide it here.
+                context_wanted = False
+            elif context_wanted and self.ger_risk_gate:
+                if not callable(router_decide):
+                    context_wanted = False
+                else:
+                    if atp_decision is None and not budget_exceeded:
+                        _ensure_prediction()
+                    context_wanted = (not budget_exceeded
+                                      and self._risk_gate_allows(atp_prediction))
+            if context_wanted and self._elapsed_ms(t0) <= budget_ms:
                 t_ger = time.perf_counter()
-                lessons = self.experience.query(
-                    prefix_spans, stext,
-                    namespace=getattr(self.config, "namespace", "default"),
-                    toolset_fingerprint=toolset_fingerprint(tools),
-                    schema_version=SCHEMA_VERSION,
-                    t=time.time(), source_task_id=trace_id,
-                )
-                ger_pairs = self.experience.compile_lesson_pairs(lessons)
-                ger_lesson_ids = [lid for lid, _txt in ger_pairs]
-                ger_lesson_texts = [txt for _lid, txt in ger_pairs]
+                ger_lesson_ids, ger_lesson_texts = self._query_context(
+                    context_mode, _prefix_spans(), stext, tools, trace_id)
                 stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
 
-            # Enforced enrichment (explicit opt-in): cache key includes lesson
+            # Enforced enrichment (explicit opt-in): cache key includes context
             # ids/provenance via the enriched request; pre-enrichment keys stay
             # untouched. Shadow mode never mutates the prompt.
             call_messages = messages
             call_ekey, call_scope = ekey, scope
-            if (getattr(self.config, "ger_enforce", False)
+            if (context_enforce and context_mode != "none"
                     and ger_lesson_texts and not punished):
                 call_messages, call_ekey, call_scope = _enriched_call(
                     req, messages, ger_lesson_ids, ger_lesson_texts,
                     namespace, agent_id,
+                    max_tokens=self.context_token_budget,
                 )
 
             call_model = self.config.small_model if route == ROUTE_SMALL else self.config.large_model

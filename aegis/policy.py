@@ -324,6 +324,8 @@ def get_router(config, predictor=None):
     the heuristic router.
     """
     kind = getattr(config, "router", "heuristic")
+    if kind == "large_only":
+        return LargeOnlyRouter()
     if kind == "atp_conformal":
         return ConformalATPRouter(predictor)
     base = HeuristicRouter()
@@ -334,6 +336,6 @@ def get_router(config, predictor=None):
             base, escalate_on_uncertainty=getattr(config, "router_escalate_on_uncertainty", True)
         )
     raise ValueError(
-        "unknown router {!r}: supported values are 'heuristic', 'judge_gated', "
-        "'atp_conformal'".format(kind)
+        "unknown router {!r}: supported values are 'large_only', 'heuristic', "
+        "'judge_gated', 'atp_conformal'".format(kind)
     )

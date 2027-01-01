@@ -9,10 +9,10 @@ unless it moves a §12 headline metric or is required for correctness/safety."
 
 ## Done / complete
 
-All six v1 modules are built, wired, and tested — **274 tests pass, 1 skipped**
-(275 collected), all offline and deterministic; hardened through repeated adversarial
-review passes plus the M2/M3 v2 pillars and the 2026-12-31 consolidation to 19 files
-in `aegis/` (18 modules + `__init__.py`).
+All six v1 modules are built, wired, and tested — **292 tests pass, 1 skipped**
+(293 collected), all offline and deterministic; hardened through repeated adversarial
+review passes plus the M2/M3 v2 pillars, the 2026-12-31 consolidation to 19 files in
+`aegis/` (18 modules + `__init__.py`), and the Step-6 offline ablation-arm harness.
 Gate-0 correctness/hygiene from the v2 spec is complete, and live Groq + simple tool
 agent + BFCL v3 smoke paths are working; see [STATUS_AUDIT.md](STATUS_AUDIT.md) for
 what is still missing (M4 real-model ablations) and [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md)
@@ -22,8 +22,8 @@ for the live paths.
 |---|---|
 | **M0 Mock agent + workload** | Deterministic seeded ReAct agent; Tier-A planted generator, Tier-B emergent-Zipf generator, Tier-C adversarial minimal pairs (`workload.py`) |
 | **M1 Trace store** | SQLite spans/edges/decisions, schema-versioned, held-out `meta` labels (`store.py`, `schema.py`) |
-| **M2 AgentGate** | Exact + verifier-gated semantic cache, cascade router, shadow policy engine, fail-open (`gateway.py`, `cache.py`, `policy.py`) |
-| **M3 TraceGraph miner** | Interpretable subpath/fingerprint mining → policies; Node2Vec+clustering ablation; RQ1 head-to-head (`miner.py`) |
+| **M2 AgentGate** | Exact + verifier-gated semantic cache, cascade router (heuristic/judge-gated/conformal ATP/large-only), shadow policy engine, fail-open; dual serving + `[pricing]` + `cognitive_budget_ms`; `/health` + `/v1/models` (`gateway.py`, `cache.py`, `policy.py`) |
+| **M3 TraceGraph miner + ATP/GER** | Interpretable subpath/fingerprint mining → policies; Node2Vec+clustering ablation; RQ1 head-to-head (`miner.py`). Online prefix ATP with temperature scaling + split conformal sets and leakage audit (`predictor.py`); partitioned cross-trace GER with ≤96-token compiler, shadow default / opt-in enforce (`experience.py`); deterministic Wilson-LCB SLM promotion/quarantine trust tiers (`policy.py`) |
 | **M4 Eval suite** | Plane A (free: cost/latency/safety/regression) + Plane B (bounded: quality, false-hit, distilled judge vs gold + calibration) (`eval.py`, `judge.py`, `metrics.py`) |
 | **M5 Dashboard** | Self-contained HTML report with CIs and tier labels (`metrics.py::render_report`) |
 | **Dual-tier bench** | `aegis bench` runs Tier-A mechanism + Tier-B headline in one shot |
@@ -37,6 +37,8 @@ for the live paths.
 | **Config robustness** | env overlay (`AEGIS_*`), per-field type coercion, clear errors on malformed TOML/JSON |
 | **Packaging** | renderer shipped inside `aegis/` (non-editable `pip install .` verified in CI) |
 | **Real-trace path** | `aegis/workload.py` loader (OpenAI/ShareGPT JSONL) + `aegis/real_bench.py` + `scripts/real_run.sh` — turnkey real-model/real-trace run (see [REAL_RUN.md](REAL_RUN.md)); sample gives a realistic ~10% saving at 12% natural duplication |
+| **Step-6 ablation arms (offline)** | `ARM_PRESETS` B0–B5, `context_mode` (`none`/`placebo`/`flat_rag`/`ger`), B5 calibrated ATP failure-risk gate, `FlatRAGStore`, and `real_bench.run_arm_bench` / `--arms B0,...,B5` offline harness with per-arm KPIs and reports |
+| **BFCL v3 preregistration** | Isolated-venv adapter; committed 1800-case group-disjoint train/cal/test manifest (`benchmarks/bfcl/prereg_bfcl_v3.json`, test 725); split-exact evaluation + machine-readable score summary |
 
 ---
 
@@ -50,6 +52,9 @@ not an omission.
   no measured bottleneck justifies them for a single-host benchmark project.
 - **Node2Vec as the primary miner** — the ablation shows it does *not* beat the
   interpretable baseline (recovers a subset, cache Jaccard 0.6), so it stays an ablation.
+- **Stage-2 NLI verifier** — deliberately not adopted: the ordered-sequence Stage-1
+  verifier already meets the adversarial false-hit gate at ~0.01 ms, so no extra model
+  is added to the hot path. Kept as an opt-in idea only if live traffic exposes misses.
 - **Active learning for the judge** — not warranted at the current label budget.
 - **Multi-host / distributed serving** — out of scope; project is local-first,
   single-host by design (DESIGN.md §4 non-goals).
@@ -71,12 +76,15 @@ threatens local-first / zero-runtime-cost / no-overengineering.
    *Effort:* medium (dataset sourcing, licensing, sanitization, an ingest adapter).
    *Principle risk:* none — stays offline/local.
 
-2. **Multi-seed sweep + pre-registration commit.**
-   *Adds:* turns single-seed point estimates into the ≥10-seed CIs the protocol
-   already supports (`metrics.py` is seed-parametric); commits the pre-registration
-   hash (DESIGN.md §11.4). Pure rigor, no new code paths.
-   *Effort:* low (a loop over seeds + aggregation; machinery exists).
-   *Principle risk:* none.
+2. **Live held-out BFCL run + live B0–B5 grid.**
+   *Adds:* executes the preregistered 725-case test split and the already-implemented
+   B0–B5 arms against a real provider, turning the offline arm-harness mechanism check
+   into external-validity evidence. The manifest hash is committed; the live grid
+   (and its provider-capacity / seed protocol) is the remaining gap (see
+   EXECUTION_PLAN.md Steps 5–6).
+   *Effort:* medium-high (provider cost/rate limits; multiple runs).
+   *Principle risk:* none — evaluation is offline-provisioned; only target-model
+   calls are paid.
 
 3. **Sentence-transformer embeddings + real paraphrase value.**
    *Adds:* real semantic-cache value on true paraphrases (not just formatting
@@ -104,12 +112,9 @@ threatens local-first / zero-runtime-cost / no-overengineering.
    *Principle risk:* low if kept behind the shadow→A/B→enforce gate; do **not** allow
    silent hot-path mutation.
 
-6. **Richer verifier (cross-encoder / NLI).** *(Partly done 2026-12-30: the
-   Stage-1 ordered-sequence verifier now catches word-order pairs; mock
-   false-hit 0.0. A Stage-2 NLI verifier remains a possible hardening for
-   subtler paraphrase traps on real traffic.)*
-   *Adds:* would catch the word-order and subtler semantic minimal pairs the original
-   bag-of-tokens verifier missed (v1 false-hit 0.33).
+6. **Richer verifier (cross-encoder / NLI).** *(Not adopted for now: the Stage-1
+   ordered-sequence verifier catches word-order pairs and mock false-hit is 0.0.)*
+   *Adds:* possible hardening for subtler paraphrase traps on live traffic.
    *Effort:* medium (add a small NLI/cross-encoder, keep it CPU).
    *Principle risk:* medium — a cross-encoder per semantic hit adds latency and a
    model dependency on the hot path; must stay under the break-even budget and remain
@@ -125,15 +130,7 @@ threatens local-first / zero-runtime-cost / no-overengineering.
    *Principle risk:* medium — adds a model + label budget; justify only if the
    heuristic ceiling is shown to be the bottleneck.
 
-8. **Prometheus metrics export.**
-   *Adds:* production-style observability (`/metrics` scrape) for fail-open-rate,
-   hit-rate, latency. Nice for a real deployment.
-   *Effort:* low-medium.
-   *Principle risk:* low, but low value for a benchmark-driven single-host project —
-   the dashboard already surfaces the same numbers. Build only if AEGIS is actually
-   deployed against live traffic.
-
-9. **Distributed / multi-host serving.**
+8. **Distributed / multi-host serving.**
    *Adds:* horizontal scale.
    *Effort:* high.
    *Principle risk:* **high** — directly contradicts the local-first, single-host
@@ -144,8 +141,8 @@ threatens local-first / zero-runtime-cost / no-overengineering.
 
 ## Decision guidance
 
-If the goal is a stronger **BTP defense**, do #1 and #2 first — they convert the
-single-seed synthetic result into a multi-seed real-trace result and cost the least.
-#3 and #4 make the cache and cost claims concrete. Everything from #6 onward trades
-against the zero-runtime-cost principle and should wait for a *measured* need, exactly
-as the design intends.
+If the goal is a stronger **BTP defense**, do #1 and #2 first — they add real-trace
+and held-out external-validity evidence. #3 and #4 make the cache and cost claims
+concrete. Everything from #5 onward trades against the zero-runtime-cost principle and
+should wait for a *measured* need, exactly as the design intends. (`sweep`,
+`prereg`, and Prometheus `/metrics` are already done.)

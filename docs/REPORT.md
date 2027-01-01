@@ -1,10 +1,12 @@
 > **SUPERSEDED (2026-12-30):** This is the dated v1 report. Its verifier and
 > latency figures (false-hit 0.33, fixed 5 ms overhead, break-even 0.006) were
 > superseded by the Step 2/M2 measurements: false-hit 0.0 on the same 40-pair
-> mock set, measured control-plane overhead p95 ≈ 0.09 ms. See
-> [RESULTS.md](RESULTS.md) errata, [STATUS_AUDIT.md](STATUS_AUDIT.md), and
-> [EXECUTION_PLAN.md](EXECUTION_PLAN.md) for current numbers. Retained as the
-> v1 delivery record; do not cite its figures as current.
+> mock set, measured control-plane overhead p95 ≈ 0.09 ms, and judge ECE ≈ 0.0012
+> after temperature scaling. See [RESULTS.md](RESULTS.md) errata,
+> [STATUS_AUDIT.md](STATUS_AUDIT.md), and [EXECUTION_PLAN.md](EXECUTION_PLAN.md)
+> for current numbers. Retained as the v1 delivery record; do not cite its
+> figures as current. Inline `[v1 legacy]` labels mark the superseded claims below;
+> the current offline suite is 293 tests (292 passed, 1 skipped).
 
 # AEGIS — Agent Efficiency, Graph-Intelligence & Scoring
 ### A local-first, zero-runtime-LLM platform for making agents cheaper and more reliable, proven with a deterministic eval loop
@@ -18,7 +20,7 @@
 
 ## Abstract
 
-LLM agents are expensive and unreliable *at runtime*: every step is a paid, high-latency, non-deterministic API call, and failures (loops, hallucinated tools, schema violations, silent quality drops) are hard to catch. AEGIS is a local-first platform that makes any OpenAI/Anthropic-style agent cheaper and more reliable while its own machinery makes **zero LLM calls at runtime** — all hot-path work (embeddings, ANN, graph mining, the quality judge) is local CPU. The central research claim (RQ1) is a formally-specified operator mapping the offline graph structure of past trajectories to runtime cache/route/prune policies, validated against a trivial interpretable baseline inside a zero-LLM measurement loop. On an emergent-structure **synthetic** Tier-B corpus (n=300, seed 42) with Zipf duplication measured at 0.79 — a property of the fixed intent bank, higher than realistic traffic — a safe-by-default exact + verifier-gated semantic cache saves **93.4% of cost** (95% CI 90.5–96.1) at a **93.3% hit-rate**, with a **modelled** p50 latency of 5 ms above a break-even hit-rate of 0.006. Honesty is instrumented: on an adversarial minimal-pair set the semantic verifier's worst-case **false-hit rate is 0.33** (word-order pairs it provably cannot catch), and down-routing to the small model costs 0.28 in quality. The distilled CPU judge reaches κ=1.0 versus exact gold, but this is a **diagnostic** mechanism check (lexical separability of a planted token on the mock oracle), not an RQ3 quality claim. For RQ1, a Node2Vec+clustering arm does **not** beat the interpretable miner (it recovers a subset, cache-policy Jaccard = 0.6). Results are deterministic and reproducible from a single seeded command; all figures use the offline deterministic MockProvider, so cost/latency are modelled, not measured against a real model.
+LLM agents are expensive and unreliable *at runtime*: every step is a paid, high-latency, non-deterministic API call, and failures (loops, hallucinated tools, schema violations, silent quality drops) are hard to catch. AEGIS is a local-first platform that makes any OpenAI/Anthropic-style agent cheaper and more reliable while its own machinery makes **zero LLM calls at runtime** — all hot-path work (embeddings, ANN, graph mining, the quality judge) is local CPU. The central research claim (RQ1) is a formally-specified operator mapping the offline graph structure of past trajectories to runtime cache/route/prune policies, validated against a trivial interpretable baseline inside a zero-LLM measurement loop. On an emergent-structure **synthetic** Tier-B corpus (n=300, seed 42) with Zipf duplication measured at 0.79 — a property of the fixed intent bank, higher than realistic traffic — a safe-by-default exact + verifier-gated semantic cache saves **93.4% of cost** (95% CI 90.5–96.1) at a **93.3% hit-rate** `[v1 legacy: 5 ms fixed latency/break-even 0.006 superseded by measured per-span overhead]`. Honesty is instrumented: on an adversarial minimal-pair set the semantic verifier's worst-case **false-hit rate was 0.33 in v1** `[v1 legacy; superseded by 0.0 with the ordered-sequence verifier]`, and down-routing to the small model costs 0.28 in quality. The distilled CPU judge reaches κ=1.0 versus exact gold, but this is a **diagnostic** mechanism check (lexical separability of a planted token on the mock oracle), not an RQ3 quality claim. For RQ1, a Node2Vec+clustering arm does **not** beat the interpretable miner (it recovers a subset, cache-policy Jaccard = 0.6). Results are deterministic and reproducible from a single seeded command; all figures use the offline deterministic MockProvider, so cost/latency are modelled, not measured against a real model.
 
 ---
 
@@ -33,7 +35,7 @@ LLM agents pay, per step, in three currencies: **money** (tokens), **latency** (
 - **A zero-runtime-LLM, local-first gateway.** Exact-match cache, verifier-gated semantic cache, heuristic + judge-gated cascade router, shadow-mode policy engine, fail-open — all local CPU.
 - **A split, honest eval loop.** Plane A (free, deterministic: cost/latency/safety/regression by replaying the decision layer over recorded traces) + Plane B (bounded quality via a distilled CPU judge evaluated against gold with calibration).
 - **A three-tier corpus discipline** that never pools mechanism (planted), headline (emergent-structure synthetic), and adversarial data, with every headline number carrying a 95% CI.
-- **A reproducible artifact:** ~8.6k LOC across 19 files (18 modules + `__init__.py`), 275 tests (274 passed, 1 skipped), one seeded command, numpy-only core.
+- **A reproducible artifact:** ~8.6k LOC across 19 files (18 modules + `__init__.py`), 293 tests (292 passed, 1 skipped; v1 report body counts below are historical), one seeded command, numpy-only core.
 
 **Positioning vs the author's Adobe work.** AEGIS is deliberately distinct from the author's Adobe/MHSC internship (an **LLM-driven, online** harness optimizer). AEGIS is **deterministic + local + graph-analytics with a zero-LLM eval loop**, and asks a different, falsifiable question (RQ1). Schema, harness, and methodology are re-derived from public sources; no Adobe IP is used.
 
@@ -124,14 +126,14 @@ The cache/replay key is the **full normalized request** (system + all messages +
 
 **Tech stack.** Python 3.11+; the core is **numpy-only** and runs fully offline. Optional extras are behind install flags and unit-tested against fakes: `.[serve]` (FastAPI HTTP gateway), `.[cache]` (Redis exact-cache store), `.[fast]` (hnswlib ANN), `.[embed]` (sentence-transformers), `.[graph]` (networkx/node2vec for the learned M3 ablation). Everything degrades gracefully — Redis falls back to memory, ANN falls back to brute force, Node2Vec falls back to a numpy n-gram embedding.
 
-**Scale.** ~8,633 LOC across 19 files (18 modules + `__init__.py`) in `aegis/` (13,321 LOC including `tests/`); 275 tests (274 passed, 1 skipped).
+**Scale.** ~8,633 LOC across 19 files (18 modules + `__init__.py`) in `aegis/` (LOC snapshot from v1; current tree is the same 19 files); 293 tests (292 passed, 1 skipped).
 
 **Key mechanisms.**
 
 - **Exact cache** (`cache.ExactCache`) — TTL + LRU map on the full-request hash. Always correct: it can only return the answer to a byte-identical request.
-- **Semantic cache + verifier** (`cache.SemanticCache`, `cache.HeuristicVerifier`) — an ANN top-1 above `similarity_threshold=0.83` is served *only if* the minimal-pair verifier also passes. The verifier rejects a hit when the two prompts differ in **numbers** (multiset), **negation** count, or **content tokens** (which subsumes entity/tense/antonym swaps). The known residual is **word-order** pairs with the same token set — deliberately left in the adversarial set so the false-hit KPI is a real worst case, not 0.0 by construction.
-- **Cascade router** (`router.HeuristicRouter`, `router.JudgeGatedRouter`) — a zero-LLM hardness score from prompt length + reasoning cue words routes "easy" requests to the small model; the judge-gated variant escalates low-confidence small routes to the large model ("pay rather than risk a regression").
-- **Deterministic replay** (`eval.replay_decision_layer`) — replays the decision layer over recorded traces: 0 cost per hit, recorded cost per miss, +5 ms embedding/ANN overhead on every request. Harness-regression uses a *normalized* Levenshtein trajectory diff (not byte-equality, since provider outputs are not byte-reproducible).
+- **Semantic cache + verifier** (`cache.SemanticCache`, `cache.HeuristicVerifier`) — an ANN top-1 above `similarity_threshold=0.83` is served *only if* the minimal-pair verifier also passes. The v1 verifier rejected hits when prompts differed in **numbers** (multiset), **negation** count, or **content tokens**, leaving **word-order** pairs as the documented residual (`[v1 legacy: false-hit 0.33]`). The shipped Step-2 ordered-sequence verifier also checks token/number order and tool-schema fingerprints; adversarial false-hit is **0.0** on the same 40-pair mock set (Stage-2 NLI deliberately not adopted).
+- **Cascade router** (`policy.HeuristicRouter`, `policy.JudgeGatedRouter`, plus `ConformalATPRouter` / `LargeOnlyRouter` in v2) — a zero-LLM hardness score from prompt length + reasoning cue words routes "easy" requests to the small model; the judge-gated variant escalates low-confidence small routes to the large model ("pay rather than risk a regression").
+- **Deterministic replay** (`eval.replay_decision_layer`) — replays the decision layer over recorded traces: 0 cost per hit, recorded cost per miss; `[v1 legacy: +5 ms fixed embedding/ANN overhead]` superseded by measured per-span `cognitive_latency_ms` (median/timed-embed fallback only for legacy spans lacking decisions). Harness-regression uses a *normalized* Levenshtein trajectory diff (not byte-equality, since provider outputs are not byte-reproducible).
 - **Distilled judge** (`judge.DistilledJudge`) — numpy logistic regression over local embeddings, deterministic (zero-init GD), reporting student-vs-gold / teacher-vs-gold / student-vs-teacher κ plus ECE/Brier calibration.
 - **Local-LLM provider** (`providers.LocalLLMProvider`) — treats any OpenAI-shaped local server (Ollama / LM Studio / llama.cpp / vLLM) as a first-class, **zero-cost** provider; the offline default is a deterministic `MockProvider` with a stable hidden difficulty function.
 
@@ -150,7 +152,7 @@ The cache/replay key is the **full normalized request** (system + all messages +
 
 **Judge evaluation.** Three-way, always together: **student-vs-gold** (the number that matters), teacher-vs-gold (exposes oracle bias), student-vs-teacher (diagnostic), plus calibration (ECE/Brier), since the judge may gate caching.
 
-**Honest latency.** No "excluding embedding." A hit pays local embedding + ANN overhead (5 ms); a **miss pays that overhead on top of full generation**. AEGIS is a net latency win only above the published **break-even hit-rate**.
+**Honest latency.** No "excluding embedding." `[v1 legacy: a hit pays a fixed 5 ms overhead]` — current code measures per-request control-plane overhead (`cognitive_latency_ms`, p95 ≈ 0.09 ms on the 300-request mock run; budget 15 ms) and a **miss pays that overhead on top of full generation**. AEGIS is a net latency win only above the published **break-even hit-rate**.
 
 ---
 
@@ -164,9 +166,9 @@ All numbers below are from `artifacts/kpis.json` (n=300, seed 42, mock provider)
 |---|---|---|---|
 | Cost saved | **93.4%** | 90.5 – 96.1 | $0.109 → $0.007 per 1k requests |
 | Cache hit-rate | 93.3% | 90.3 – 96.0 | exact 0.79 + verifier-gated semantic 0.143 |
-| Latency p50 | 800 → **5 ms** | — | baseline vs AEGIS |
-| Latency p95 | 800 → 805 ms | — | a miss pays generation + 5 ms overhead |
-| Break-even hit-rate | 0.006 | — | net latency win above this; observed 0.933 ≫ 0.006 |
+| Latency p50 | 800 → **5 ms** `[v1 legacy]` | — | baseline vs AEGIS; superseded by measured per-span overhead (~0.09 ms p95 control plane) |
+| Latency p95 | 800 → 805 ms `[v1 legacy]` | — | a miss pays generation + measured control-plane overhead (v1 fixed 5 ms) |
+| Break-even hit-rate | 0.006 `[v1 legacy]` | — | superseded by measured overhead; current golden bench derives break-even from measured latency |
 | Down-route quality Δ | **0.277** | 0.227 – 0.327 | honest quality cost of routing hard prompts to the small model |
 | Fail-open count | 0 | — | benefits did not silently vanish |
 
@@ -174,7 +176,7 @@ The headline savings are dominated by **exact** duplication (0.79), which emerge
 
 ### 7.2 False-hit worst case (RQ2, Tier C)
 
-On 40 adversarial minimal pairs the verifier admits a top-1 hit 37.5% of the time, of which **33.3% are false hits**. Every false hit is the same word-order trap — *"profit before tax"* vs *"tax before profit"* — identical token sets the content-token verifier cannot distinguish. This is the deliberately-honest worst case: the verifier catches number/negation/entity/tense/antonym changes but not pure reordering.
+`[v1 legacy — do not cite as current]` On 40 adversarial minimal pairs the v1 verifier admitted a top-1 hit 37.5% of the time, of which **33.3% were false hits** (the word-order trap *"profit before tax"* vs *"tax before profit"*). The Step-2 ordered-sequence verifier now catches these; current adversarial false-hit is **0.0** on the same mock set (see `docs/RESULTS.md` and `docs/STATUS_AUDIT.md`).
 
 ### 7.3 RQ1 — interpretable vs learned mining
 
@@ -193,7 +195,7 @@ The learned arm recovers only a **subset** of the interpretable baseline's cache
 | Student vs gold | **1.00** | the headline: the CPU judge matches exact gold |
 | Teacher vs gold | 0.51 | the LLM teacher is the noisier oracle |
 | Student vs teacher | 0.51 | diagnostic only |
-| Calibration | ECE 0.18, Brier 0.038 | usable but not tightly calibrated |
+| Calibration | ECE 0.18, Brier 0.038 `[v1 legacy]` | superseded by temperature-scaled ECE 0.0012 / Brier on group-disjoint test |
 
 The distilled judge reproduces gold labels exactly on this corpus and beats its own noisy teacher (κ 0.51). The gold signal here is deterministic (the `::DEGRADED` suffix), so κ=1.0 reflects a clean-separation task, not human-annotation difficulty — see §8.
 
@@ -281,7 +283,7 @@ python -m aegis.cli mock  --n 200 --db run.sqlite   # generate + run a workload 
 python -m aegis.cli mine  --db run.sqlite           # mine policies + print the failure report
 python -m aegis.cli report --kpis artifacts/kpis.json --out artifacts/report.html
 python -m aegis.cli gateway --port 8080             # OpenAI-compatible gateway (needs .[serve])
-python -m pytest -q                                 # 275 tests (274 passed, 1 skipped)
+python -m pytest -q                                 # 293 tests (292 passed, 1 skipped)
 ```
 
 **Optional real-provider / real-embedding paths** (mechanism present, unit-tested against fakes):

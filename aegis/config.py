@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, get_type_hints
 
 
@@ -26,6 +26,55 @@ MODEL_PRESETS: dict[str, dict[str, str]] = {
         "reasoning_effort": "none",
     },
 }
+# Ablation-arm presets (EXECUTION_PLAN.md Step 6). Each arm is a fixed
+# behavioral config; artifact paths (policy/atp/experience/flat_rag) are set by
+# the harness so every arm trains/evaluates on the same split.
+ARM_PRESETS: dict[str, dict[str, Any]] = {
+    "B0": {"default_cache_mode": "off", "router": "large_only",
+           "policy_enforce": False, "context_mode": "none",
+           "context_enforce": False, "ger_enforce": False,
+           "ger_risk_gate": False},
+    "B1": {"default_cache_mode": "semantic", "router": "heuristic",
+           "policy_enforce": True, "context_mode": "none",
+           "context_enforce": False, "ger_enforce": False,
+           "ger_risk_gate": False},
+    "B2": {"default_cache_mode": "semantic", "router": "atp_conformal",
+           "policy_enforce": True, "context_mode": "placebo",
+           "context_enforce": True, "ger_enforce": False,
+           "ger_risk_gate": False},
+    "B3": {"default_cache_mode": "semantic", "router": "atp_conformal",
+           "policy_enforce": True, "context_mode": "flat_rag",
+           "context_enforce": True, "ger_enforce": False,
+           "ger_risk_gate": False},
+    "B4": {"default_cache_mode": "semantic", "router": "atp_conformal",
+           "policy_enforce": True, "context_mode": "ger",
+           "context_enforce": True, "ger_enforce": False,
+           "ger_risk_gate": False},
+    "B5": {"default_cache_mode": "semantic", "router": "atp_conformal",
+           "policy_enforce": True, "context_mode": "ger",
+           "context_enforce": True, "ger_enforce": False,
+           "ger_risk_gate": True},
+}
+
+
+def apply_arm_preset(config, arm: str | None):
+    """Apply a B0-B5 ablation-arm preset and return the updated config.
+
+    B2 uses a token-matched non-retrieved placebo block, B3 flat cosine top-k
+    raw trajectory excerpts, B4 contrastive GER without the ATP risk gate, and
+    B5 GER gated by a calibrated ATP failure-risk set. B5 keeps the local
+    HeuristicVerifier for semantic hits (Stage-2 NLI was deliberately dropped).
+    """
+    key = str(arm or "").strip().upper()
+    if not key:
+        return config
+    if key not in ARM_PRESETS:
+        raise ValueError(
+            f"unknown ablation arm {arm!r}: supported values are "
+            f"{', '.join(sorted(ARM_PRESETS))}")
+    return replace(config, **ARM_PRESETS[key])
+
+
 _DOTENV_INJECTED: dict[str, str] = {}
 _PRESET_ALIASES = {
     "gpt": "gpt-oss",
@@ -68,6 +117,11 @@ _ENV_OVERLAY = {
     "AEGIS_ATP_MODEL_PATH": "atp_model_path",
     "AEGIS_EXPERIENCE_PATH": "experience_path",
     "AEGIS_GER_ENFORCE": "ger_enforce",
+    "AEGIS_CONTEXT_MODE": "context_mode",
+    "AEGIS_CONTEXT_ENFORCE": "context_enforce",
+    "AEGIS_GER_RISK_GATE": "ger_risk_gate",
+    "AEGIS_FLAT_RAG_PATH": "flat_rag_path",
+    "AEGIS_CONTEXT_TOKEN_BUDGET": "context_token_budget",
     "AEGIS_AGENT_TIERING": "agent_tiering",
     "AEGIS_AGENT_MIN_PROMOTE": "agent_min_promote",
     "AEGIS_AGENT_PROMOTE_LCB": "agent_promote_lcb",
@@ -221,7 +275,13 @@ class AegisConfig:
     router_escalate_on_uncertainty: bool = True
     atp_model_path: str = ""        # trained TrajectoryPredictor JSON (fail-closed if absent)
     experience_path: str = ""       # ExperienceStore JSON for GER
-    ger_enforce: bool = False       # shadow-only by default (M3 gate)
+    ger_enforce: bool = False       # shadow-only by default (M3 gate; legacy alias)
+    # ablation context arms (Step 6): "none" | "placebo" | "flat_rag" | "ger"
+    context_mode: str = "ger"
+    context_enforce: bool = False   # generalized GER-enforce switch (B2-B5)
+    ger_risk_gate: bool = False     # B5: enrich only on calibrated ATP failure risk
+    flat_rag_path: str = ""         # FlatRAGStore JSON for B3
+    context_token_budget: int = 96  # per-block whitespace-token cap
     # deterministic agent promotion / quarantine (policy.py)
     agent_tiering: bool = True
     agent_recent_limit: int = 50    # completed traces in the rolling window

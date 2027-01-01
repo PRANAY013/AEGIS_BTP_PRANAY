@@ -73,7 +73,12 @@ This isolates AEGIS overhead/caching/routing effects because the benchmark, prom
   - keep URL lookup separate: direct uses `GROQ_BASE_URL` / `AEGIS_BASE_URL`, while AEGIS uses only `AEGIS_BFCL_BASE_URL` (default `http://127.0.0.1:8080/v1`) so the upstream `.env` URL cannot silently bypass the gateway;
   - run `bfcl generate` / `bfcl evaluate` with `BFCL_PROJECT_ROOT` set to an output dir and score only the generated subset.
 - We keep BFCL in an isolated virtualenv (`benchmarks/bfcl/.venv`, Python 3.11) because `bfcl-eval==2025.6.8` pins old dependencies (notably `numpy==1.26.4`) that conflict with this repo's environment.
-- Default subset is small (`simple`, `parallel`, `multi_turn_base`) and can be narrowed with `--limit` for free-tier safety.
+- With no `--test-category`, `generate`/`evaluate` default to the single category `simple`. `--test-category` accepts comma-separated lists or BFCL collection names (`multi_turn`, `single_turn`, etc.); `prereg` defaults to the 8-category Step-5 pool. `--limit N` still works without a manifest for small free-tier smoke runs.
+- The adapter resolves `BFCL_PROJECT_ROOT` (absolute, expanding `~`) **before** importing `bfcl_eval`, so upstream `result/`, `score/`, and `test_case_ids_to_generate.json` never land in site-packages and relative roots are not double-prefixed; `result/`+`score/` directories are created only for generate/evaluate.
+- Manifest loads verify schema, canonical `prereg_sha256`, split partition integrity, and counts; tampered or missing-split manifests are rejected. `prereg` refuses to overwrite an existing manifest unless `--force` is passed.
+- `generate` and `evaluate` support `--preset` (`gpt-oss`/`qwen`), validate the requested registered model ID against the resolved API-model mapping, and apply Qwen's `reasoning_effort="none"` identically to **both** direct and AEGIS handlers. Unknown presets fail loudly. Slugs sanitize all non-alphanumeric characters (BFCL unescapes `_` to `/`).
+- `--from-prereg` cannot be combined with `--limit`; `--test-category` must name categories present in the manifest. Before a split/limited run, existing result files for affected categories are quarantined (`.pre_run.bak`) because upstream BFCL merges when `allow_overwrite=True` + `run_ids=True`.
+- `evaluate --from-prereg ... --split test` scores strictly the manifest IDs for that split: extra IDs (e.g. merged train/cal rows) and missing IDs are rejected, one failed/missing category does not abort the others, and a machine-readable `score/aegis_score_summary.json` (under `score/<model>/`) records manifest path/hash, model/API model, split, seed, expected/scored counts, per-category accuracy/n/errors, and total counts.
 
 ### Small comparison (smoke only, not a benchmark claim)
 BFCL v3 `simple` cases `simple_0`, `simple_1` with `openai/gpt-oss-120b` on Groq:
@@ -88,19 +93,39 @@ This only validates that the direct-vs-AEGIS wiring preserves BFCL correctness a
 
 ### Preregistered Step-5 split
 `benchmarks/bfcl/aegis_bfcl.py` includes an offline `prereg` command that builds
-a per-category group-disjoint 40/20/40 train/cal/test manifest over BFCL v3
-prompt files (groups: sorted tool-function names for single-turn,
-`involved_classes` for multi-turn) and records a canonical SHA-256. The
-committed `benchmarks/bfcl/prereg_bfcl_v3.json` covers 1800 cases across
-`simple`, `parallel`, `multiple`, `parallel_multiple`, `multi_turn_base`,
-`multi_turn_miss_func`, `multi_turn_miss_param`, and `multi_turn_long_context`
-(train 690 / cal 385 / test 725; `prereg_sha256 =
-1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`). `generate`
-and `evaluate` accept comma-separated category lists and
-`--from-prereg ... --split test`; the test split must not be used for tuning.
+a per-category group-disjoint train/cal/test manifest over BFCL v3 prompt files
+(groups: sorted tool-function names for single-turn, `involved_classes` for
+multi-turn; target ~40/20/40 **by group count**, with stable SHA-256 ordering) and
+records a canonical SHA-256. The committed `benchmarks/bfcl/prereg_bfcl_v3.json`
+covers 1800 cases across 8 Python non-live categories: `simple`, `parallel`,
+`multiple`, `parallel_multiple`, `multi_turn_base`, `multi_turn_miss_func`,
+`multi_turn_miss_param`, and `multi_turn_long_context` (train 690 / cal 385 /
+test 725; `prereg_sha256 =
+1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`).
+
+**Scope and skew:** the manifest excludes `irrelevance`, the `java`/`javascript`
+non-Python rows, and all `live_*` categories; the `single_turn`/`multi_turn`/
+`non_live` collection names expand to BFCL's own mappings, but only the 8 concrete
+categories above are preregistered. Because each
+category is split independently into groups (~40/20/40 by group count), category
+case fractions can skew substantially from 40/20/40 — e.g.
+`multi_turn_miss_func` is 61/46/93 cases (~30.5%/23%/46.5%). Report per-category
+counts alongside aggregate results.
+
+`generate` and `evaluate` accept `--from-prereg benchmarks/bfcl/prereg_bfcl_v3.json
+--split test` (plus comma-separated `--test-category` subsets within the manifest);
+`generate` quarantines stale result files, and `evaluate` requires exact split IDs
+and writes `score/<model>/aegis_score_summary.json`. The manifest is verified on
+load and cannot be overwritten without `--force`. The test split must not be used
+for tuning. Note: the manifest `seed` (42) is the split seed; `generate` currently
+has no sampling `--seed` flag (temperature is fixed by `--temperature`, default
+0.001), so a ≥10-seed live protocol is not implemented yet and must be defined
+without touching the fixed manifest hash.
 
 ### Limitations / honesty
 - Groq pricing for `openai/gpt-oss-20b` ($0.17/$0.36 per 1M tokens) and `openai/gpt-oss-120b` ($0.33/$0.71) is added to `aegis/providers.py` from Groq's published rates; unknown real models must get explicit rates before reporting cost KPIs.
 - BFCL v3 prompt/response generation still consumes model tokens; run small subsets first.
 - AEGIS semantic cache is only useful when requests repeat or are near-duplicates; BFCL is primarily a correctness benchmark, not a cache-hit benchmark.
-- Some BFCL categories require stateful execution/environment handling; start with supported categories and record unsupported ones.
+- Some BFCL categories require stateful execution/environment handling; this manifest intentionally scopes to the 8 Python non-live categories above and records exclusions (`irrelevance`, `java`, `javascript`, `live_*`).
+- The committed manifest is preregistered but no ≥250-case live test-split run has been executed yet; offline tests verify manifest integrity, split-exact scoring, CLI conflicts, and preset/handler parity only.
+- BFCL `generate` currently has no per-run sampling seed option; only manifest split seed 42 exists. Do not claim ≥10-seed live BFCL evidence until that protocol is implemented and run.
