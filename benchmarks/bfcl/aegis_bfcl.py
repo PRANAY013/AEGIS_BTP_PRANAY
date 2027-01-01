@@ -4,11 +4,17 @@ Registers two model IDs:
   - groq-<slug>-direct-FC   (Groq OpenAI-compatible endpoint)
   - groq-<slug>-aegis-FC    (AEGIS /v1/chat/completions -> Groq)
 
+Also provides an offline ``prereg`` command that writes a deterministic,
+per-category, group-disjoint 40/20/40 train/cal/test manifest over the BFCL v3
+prompt files and records its canonical SHA-256. Run ``prereg`` and commit the
+manifest BEFORE any final test-split evaluation (EXECUTION_PLAN.md Step 5).
+
 The endpoint and key come from env vars (repo .env is loaded first, shell wins).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -17,6 +23,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 DEFAULT_CATEGORY = "simple"
+# Default Step-5 evaluation pool: core single-turn + all multi-turn categories.
+DEFAULT_CATEGORIES = (
+    "simple,parallel,multiple,parallel_multiple,"
+    "multi_turn_base,multi_turn_miss_func,multi_turn_miss_param,"
+    "multi_turn_long_context"
+)
+SPLIT_NAMES = ("train", "cal", "test")
 # Mirror of aegis.config.MODEL_PRESETS (this adapter runs in an isolated venv).
 MODEL_PRESETS = {
     "gpt-oss": "openai/gpt-oss-120b",
@@ -50,6 +63,147 @@ def _import_bfcl():
             f"Import error: {exc}"
         )
     return MODEL_CONFIG_MAPPING, ModelConfig, OpenAIHandler
+
+
+def split_categories(raw) -> list[str]:
+    """Parse a comma-separated or list category spec into an ordered unique list."""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw]
+    else:
+        parts = [x.strip() for x in str(raw or "").split(",")]
+    return list(dict.fromkeys([p for p in parts if p]))
+
+
+def case_group_key(category: str, item: dict) -> str:
+    """Deterministic leakage-guard group for a BFCL case.
+
+    Single-turn cases group by the sorted tool-function schema names they expose;
+    multi-turn cases group by their involved environment classes. Scoping by
+    category keeps same-named tools in different categories independent.
+    """
+    funcs = item.get("function")
+    names: list[str] = []
+    if isinstance(funcs, list) and funcs and isinstance(funcs[0], dict):
+        names = sorted(str(f.get("name", "")) for f in funcs)
+    else:
+        classes = item.get("involved_classes")
+        if isinstance(classes, list) and classes:
+            names = sorted(str(c) for c in classes)
+    if not names:
+        names = [str(item.get("id", ""))]
+    return f"{category}|{','.join(names)}"
+
+
+def _split_groups(groups: list[str], seed: int, category: str) -> dict[str, str]:
+    """Per-category group-disjoint 40/20/40 assignment, stable SHA-256 ordering."""
+    unique = sorted(set(groups), key=lambda g: hashlib.sha256(
+        f"{seed}|{category}|{g}".encode("utf-8")).hexdigest())
+    n = len(unique)
+    out: dict[str, str] = {}
+    if n == 0:
+        return out
+    if n == 1:
+        return {unique[0]: "train"}
+    if n == 2:
+        return {unique[0]: "train", unique[1]: "test"}
+    n_test = max(1, int(round(0.4 * n)))
+    n_cal = max(1, int(round(0.2 * n)))
+    n_train = n - n_test - n_cal
+    if n_train < 1:
+        n_train = 1
+        n_test = max(1, n - n_train - n_cal)
+    for i, g in enumerate(unique):
+        if i < n_train:
+            out[g] = "train"
+        elif i < n_train + n_cal:
+            out[g] = "cal"
+        else:
+            out[g] = "test"
+    return out
+
+
+def build_prereg_manifest(category_items: dict[str, list[dict]],
+                          categories: list[str] | None = None,
+                          seed: int = 42, min_test: int = 250) -> dict:
+    """Build a deterministic group-disjoint BFCL v3 split manifest + SHA-256.
+
+    Pure stdlib (no bfcl import) so it is unit-testable offline. Each category
+    is split independently so every category appears in train/cal/test; groups
+    never cross splits. Raises ``ValueError`` if the test split is below
+    ``min_test``; raises ``ValueError`` on duplicate IDs.
+    """
+    cats = list(categories) if categories is not None else list(category_items)
+    splits_by_category = {name: {} for name in SPLIT_NAMES}
+    group_counts = {name: 0 for name in SPLIT_NAMES}
+    seen_ids: set[str] = set()
+    all_ids: list[str] = []
+
+    for cat in cats:
+        items = category_items.get(cat, [])
+        groups = [case_group_key(cat, it) for it in items]
+        assignment = _split_groups(groups, seed, cat)
+        for split in SPLIT_NAMES:
+            splits_by_category[split][cat] = []
+        for it, grp in zip(items, groups):
+            cid = str(it.get("id"))
+            if not cid or cid == "None":
+                raise ValueError(f"case without id in category {cat!r}")
+            if cid in seen_ids:
+                raise ValueError(f"duplicate case id {cid!r}")
+            seen_ids.add(cid)
+            all_ids.append(cid)
+            splits_by_category[assignment[grp]][cat].append(cid)
+        for split in SPLIT_NAMES:
+            splits_by_category[split][cat].sort()
+            group_counts[split] += sum(
+                1 for g, s in assignment.items() if s == split)
+
+    test_count = sum(len(v) for v in splits_by_category["test"].values())
+    if test_count < min_test:
+        raise ValueError(
+            f"test split has {test_count} cases, below min_test={min_test}; "
+            "add categories/cases or lower --min-test")
+
+    flat_splits = {
+        split: sorted(cid for ids in by_cat.values() for cid in ids)
+        for split, by_cat in splits_by_category.items()
+    }
+    counts = {split: len(ids) for split, ids in flat_splits.items()}
+    category_counts = {
+        split: {cat: len(ids) for cat, ids in by_cat.items()}
+        for split, by_cat in splits_by_category.items()
+    }
+    payload = {
+        "schema": "aegis.bfcl.prereg.v1",
+        "dataset": "BFCL v3 (bfcl-eval==2025.6.8)",
+        "seed": int(seed),
+        "categories": cats,
+        "split_method": (
+            "per-category group-disjoint 40/20/40 train/cal/test; groups = "
+            "sorted tool function names (single-turn) or involved_classes "
+            "(multi-turn), scoped by category; stable SHA-256 ordering"
+        ),
+        "fractions": {"train": 0.4, "cal": 0.2, "test": 0.4},
+        "counts": counts,
+        "category_counts": category_counts,
+        "group_counts": group_counts,
+        "total_cases": len(all_ids),
+        "splits": flat_splits,
+        "splits_by_category": splits_by_category,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["prereg_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return payload
+
+
+def select_prereg_ids(manifest: dict, split: str = "test",
+                      categories: list[str] | None = None) -> dict[str, list[str]]:
+    """Return ``{category: [case ids]}`` for one split of a prereg manifest."""
+    if split not in SPLIT_NAMES:
+        raise ValueError(f"unknown split {split!r}; expected one of {SPLIT_NAMES}")
+    by_cat = manifest.get("splits_by_category", {}).get(split, {})
+    cats = categories if categories is not None else list(by_cat)
+    return {cat: list(by_cat.get(cat, [])) for cat in cats if by_cat.get(cat)}
 
 
 def _make_handler(
@@ -139,14 +293,40 @@ def _project_root() -> Path:
     return root
 
 
-def _write_test_ids(project_root: Path, category: str, limit: int) -> None:
+def _load_bfcl_items(categories: list[str]) -> dict[str, list[dict]]:
+    from bfcl_eval.constants.category_mapping import TEST_FILE_MAPPING
+    from bfcl_eval.constants.eval_config import PROMPT_PATH
+    from bfcl_eval.utils import load_file
+
+    out: dict[str, list[dict]] = {}
+    for category in categories:
+        if category not in TEST_FILE_MAPPING:
+            known = ", ".join(sorted(TEST_FILE_MAPPING))
+            raise SystemExit(f"Unknown BFCL category {category!r}. Known: {known}")
+        prompt_file = PROMPT_PATH / TEST_FILE_MAPPING[category]
+        if not prompt_file.exists():
+            raise SystemExit(f"BFCL prompt file missing: {prompt_file}")
+        out[category] = load_file(prompt_file, sort_by_id=True)
+    return out
+
+
+def _write_test_ids(project_root: Path, categories: list[str], limit: int) -> None:
     from bfcl_eval.constants.category_mapping import TEST_FILE_MAPPING
     from bfcl_eval.constants.eval_config import PROMPT_PATH, TEST_IDS_TO_GENERATE_PATH
     from bfcl_eval.utils import load_file
 
-    cases = load_file(PROMPT_PATH / TEST_FILE_MAPPING[category])
-    ids = [c["id"] for c in cases[:limit]]
-    TEST_IDS_TO_GENERATE_PATH.write_text(json.dumps({category: ids}, indent=2))
+    mapping: dict[str, list[str]] = {}
+    for category in categories:
+        cases = load_file(PROMPT_PATH / TEST_FILE_MAPPING[category])
+        mapping[category] = [c["id"] for c in cases[:limit]] if limit > 0 else [
+            c["id"] for c in cases]
+    TEST_IDS_TO_GENERATE_PATH.write_text(json.dumps(mapping, indent=2))
+
+
+def _write_selected_ids(project_root: Path,
+                        selected: dict[str, list[str]]) -> None:
+    from bfcl_eval.constants.eval_config import TEST_IDS_TO_GENERATE_PATH
+    TEST_IDS_TO_GENERATE_PATH.write_text(json.dumps(selected, indent=2))
 
 
 def _evaluate_subset(model_name: str, category: str, result_dir: Path, score_dir: Path) -> None:
@@ -198,6 +378,16 @@ def _evaluate_subset(model_name: str, category: str, result_dir: Path, score_dir
     print(f"BFCL v3 {model_name} {category}: accuracy={accuracy:.4f} ({n} cases) -> {score_file}")
 
 
+def _effective_categories(args, manifest: dict | None) -> list[str]:
+    if getattr(args, "test_category", None):
+        return split_categories(args.test_category)
+    if manifest is not None:
+        return list(manifest.get("categories", []))
+    if getattr(args, "categories", None):
+        return split_categories(args.categories)
+    return split_categories(DEFAULT_CATEGORY)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -205,19 +395,55 @@ def main(argv: list[str] | None = None) -> int:
     reg.add_argument("--model", default=None)
     reg.add_argument("--preset", default=None, choices=sorted(MODEL_PRESETS),
                      help="swap model family (e.g. qwen)")
+    pre = sub.add_parser("prereg", help="Write deterministic group-disjoint split manifest")
+    pre.add_argument("--categories", default=DEFAULT_CATEGORIES,
+                     help="comma-separated BFCL categories")
+    pre.add_argument("--seed", type=int, default=42)
+    pre.add_argument("--min-test", type=int, default=250)
+    pre.add_argument("--out", default=None,
+                     help="manifest path (default: $BFCL_PROJECT_ROOT/prereg.json)")
     gen = sub.add_parser("generate", help="Run BFCL v3 generation")
     gen.add_argument("--model", required=True)
-    gen.add_argument("--test-category", default=DEFAULT_CATEGORY)
+    gen.add_argument("--test-category", default=None,
+                     help="single category or comma-separated list")
     gen.add_argument("--limit", type=int, default=0, help="run only first N cases (0 = full category)")
     gen.add_argument("--temperature", type=float, default=0.001)
     gen.add_argument("--allow-overwrite", action="store_true")
+    gen.add_argument("--from-prereg", default=None, help="prereg manifest JSON path")
+    gen.add_argument("--split", choices=SPLIT_NAMES, default="test",
+                     help="split to run when --from-prereg is given")
     ev = sub.add_parser("evaluate", help="Score BFCL v3 results")
     ev.add_argument("--model", required=True)
-    ev.add_argument("--test-category", default=DEFAULT_CATEGORY)
+    ev.add_argument("--test-category", default=None,
+                    help="single category or comma-separated list")
+    ev.add_argument("--from-prereg", default=None, help="prereg manifest JSON path")
 
     args = parser.parse_args(argv)
     _load_repo_env()
     project_root = _project_root()
+    manifest = None
+    if getattr(args, "from_prereg", None):
+        manifest_path = Path(args.from_prereg)
+        manifest = json.loads(manifest_path.read_text())
+
+    if args.cmd == "prereg":
+        categories = split_categories(args.categories)
+        items = _load_bfcl_items(categories)
+        try:
+            payload = build_prereg_manifest(
+                items, categories=categories, seed=args.seed,
+                min_test=args.min_test)
+        except ValueError as exc:
+            print(f"[prereg] {exc}", file=sys.stderr)
+            return 2
+        out_path = Path(args.out) if args.out else project_root / "prereg.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2))
+        print(f"prereg manifest: {out_path}")
+        print(f"counts: {payload['counts']}  total={payload['total_cases']}")
+        print(f"prereg_sha256: {payload['prereg_sha256']}")
+        return 0
+
     os.environ.setdefault("BFCL_PROJECT_ROOT", str(project_root))
 
     names = register_models(
@@ -232,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Unknown model {args.model!r}. Registered: {', '.join(names)}", file=sys.stderr)
         return 2
 
+    categories = _effective_categories(args, manifest)
     result_dir = project_root / "result"
     score_dir = project_root / "score"
 
@@ -239,12 +466,20 @@ def main(argv: list[str] | None = None) -> int:
         from bfcl_eval._llm_response_generation import main as generation_main
 
         run_ids = False
-        if args.limit and args.limit > 0:
-            _write_test_ids(project_root, args.test_category, args.limit)
+        if manifest is not None:
+            selected = select_prereg_ids(manifest, args.split, categories)
+            if not selected:
+                print(f"No cases selected from split {args.split!r}", file=sys.stderr)
+                return 2
+            _write_selected_ids(project_root, selected)
+            categories = list(selected)
+            run_ids = True
+        elif args.limit and args.limit > 0:
+            _write_test_ids(project_root, categories, args.limit)
             run_ids = True
         generation_main(argparse.Namespace(
             model=[args.model],
-            test_category=[args.test_category],
+            test_category=categories,
             temperature=args.temperature,
             include_input_log=False,
             exclude_state_log=False,
@@ -261,7 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "evaluate":
-        _evaluate_subset(args.model, args.test_category, result_dir, score_dir)
+        for category in categories:
+            _evaluate_subset(args.model, category, result_dir, score_dir)
         return 0
     return 2
 

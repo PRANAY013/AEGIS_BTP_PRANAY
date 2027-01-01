@@ -18,8 +18,15 @@ All notable changes to AEGIS are documented here. Format loosely follows
 - **HTTP hardening:** `/health`, `/v1/models`, validated `/admin/policies` bearer
   auth, Prometheus `/metrics` + JSON `/stats`, request caps covering all serialized
   fields, structured fail-open logging.
-- **Tests:** `tests/test_reputation.py` plus gateway/HTTP/compiler/experience/cache
-  regressions; suite is **270 tests (269 passed, 1 skipped)** fully offline.
+- **BFCL v3 preregistration:** `benchmarks/bfcl/aegis_bfcl.py` now accepts
+  multi-category lists, supports `--from-prereg --split`, and has an offline
+  `prereg` generator producing per-category group-disjoint 40/20/40 splits with
+  a canonical SHA-256; committed `benchmarks/bfcl/prereg_bfcl_v3.json` (test
+  split 725 cases across 4 single-turn + 4 multi-turn categories, SHA-256
+  `1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`).
+- **Tests:** `tests/test_reputation.py`, `tests/test_bfcl_adapter.py` (split +
+  manifest integrity) plus gateway/HTTP/compiler/experience/cache regressions;
+  suite is **275 tests (274 passed, 1 skipped)** fully offline.
 
 ### Changed
 - **Architecture consolidation 31 → 19 files (18 modules + `__init__.py`):** removed
@@ -50,7 +57,7 @@ All notable changes to AEGIS are documented here. Format loosely follows
 
 Initial complete release. Local-first agent-efficiency platform; runs fully
 offline on the deterministic MockProvider. (Historical: 22 modules, ~4,000 LOC,
-137 tests at release; current tree is 19 files / 270 tests — see Unreleased.)
+137 tests at release; current tree is 19 files / 275 tests — see Unreleased.)
 
 ### Added
 - **M0 Mock Agent + Workload** — deterministic ReAct agent; Tier-A planted

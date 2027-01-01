@@ -9,8 +9,8 @@ unless it moves a §12 headline metric or is required for correctness/safety."
 
 ## Done / complete
 
-All six v1 modules are built, wired, and tested — **269 tests pass, 1 skipped**
-(270 collected), all offline and deterministic; hardened through repeated adversarial
+All six v1 modules are built, wired, and tested — **274 tests pass, 1 skipped**
+(275 collected), all offline and deterministic; hardened through repeated adversarial
 review passes plus the M2/M3 v2 pillars and the 2026-12-31 consolidation to 19 files
 in `aegis/` (18 modules + `__init__.py`).
 Gate-0 correctness/hygiene from the v2 spec is complete, and live Groq + simple tool

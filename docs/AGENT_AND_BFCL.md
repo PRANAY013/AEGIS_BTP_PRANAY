@@ -86,6 +86,19 @@ BFCL v3 `simple` cases `simple_0`, `simple_1` with `openai/gpt-oss-120b` on Groq
 
 This only validates that the direct-vs-AEGIS wiring preserves BFCL correctness and that AEGIS routing/caching are exercised; 2 cases cannot support quality or savings claims.
 
+### Preregistered Step-5 split
+`benchmarks/bfcl/aegis_bfcl.py` includes an offline `prereg` command that builds
+a per-category group-disjoint 40/20/40 train/cal/test manifest over BFCL v3
+prompt files (groups: sorted tool-function names for single-turn,
+`involved_classes` for multi-turn) and records a canonical SHA-256. The
+committed `benchmarks/bfcl/prereg_bfcl_v3.json` covers 1800 cases across
+`simple`, `parallel`, `multiple`, `parallel_multiple`, `multi_turn_base`,
+`multi_turn_miss_func`, `multi_turn_miss_param`, and `multi_turn_long_context`
+(train 690 / cal 385 / test 725; `prereg_sha256 =
+1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`). `generate`
+and `evaluate` accept comma-separated category lists and
+`--from-prereg ... --split test`; the test split must not be used for tuning.
+
 ### Limitations / honesty
 - Groq pricing for `openai/gpt-oss-20b` ($0.17/$0.36 per 1M tokens) and `openai/gpt-oss-120b` ($0.33/$0.71) is added to `aegis/providers.py` from Groq's published rates; unknown real models must get explicit rates before reporting cost KPIs.
 - BFCL v3 prompt/response generation still consumes model tokens; run small subsets first.

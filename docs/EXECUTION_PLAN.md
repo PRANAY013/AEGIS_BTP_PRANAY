@@ -81,18 +81,60 @@ measurable gate; a step is only checked off when its gate passes on the repo.
   workload is a single agent). All of this is the offline mock mechanism check,
   not real-model ATP/GER evidence (Step 5/6).
 
+## Step 4b · Post-consolidation hardening + regression pass  ✅ DONE (2026-12-31)
+- [x] Aggressive module consolidation **31 → 19 files** (18 modules + `__init__.py`);
+      deleted all compatibility shims and the stale `dashboard/` package; updated
+      tests and docs to canonical imports. Layout decision documented in
+      `docs/ARCHITECTURE.md` / `docs/STATUS_AUDIT.md` (`real_bench.py` stays a
+      separate CLI-level pipeline; `render_report` stays in `metrics.py`).
+- [x] Fixed and regression-tested all remaining audit findings (GER-enforced
+      cache scope, persisted-artifact recompile + lesson token cap + aligned IDs,
+      `load_policies` parsing, semantic-cache TTL/LRU/per-scope bounds, explicit
+      `cache_mode="off"` protection, lazy/reused embeddings, memoized GER
+      embeddings, geometric ANN buffer, trace-store index, bounded latency ring
+      buffer, full HTTP body cap, test-only alias/wrapper cleanup, de-flaked
+      wall-clock assertions).
+- [x] Docs/counts/changelog refreshed; bench deterministic KPIs unchanged
+      (93.4146% / 0.9333 / false-hit 0.0 / judge ECE 0.00117725).
+- Gate: ✅ offline suite green (274 passed / 1 skipped), compileall clean, bench
+  deterministic non-timing diffs = 0.
+
 ## Step 5 · M4 — Real benchmark split + baselines
-- [ ] Expand BFCL v3 adapter to multi-turn categories; group-disjoint
+- [x] Expand BFCL v3 adapter to multi-turn categories; group-disjoint
       train/cal/test (n_test ≥ 250); commit `prereg_sha256` before final test.
-- [ ] B0 vanilla and B1 AEGIS-v1 with ≥ 10 seeds; decide provider capacity
-      (throttled hosted vs. small local model) before the full grid.
+      — `aegis_bfcl.py` accepts comma-separated categories for generate/evaluate,
+      supports `--from-prereg --split`, and has an offline `prereg` command.
+      Committed `benchmarks/bfcl/prereg_bfcl_v3.json` (1800 cases across
+      `simple`, `parallel`, `multiple`, `parallel_multiple`,
+      `multi_turn_base`, `multi_turn_miss_func`, `multi_turn_miss_param`,
+      `multi_turn_long_context`; splits 690/385/725; `prereg_sha256 =
+      1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`).
+      Covered by offline tests in `tests/test_bfcl_adapter.py`.
+- [ ] Run the committed test split (725 cases) for B0 direct and B1 AEGIS-v1
+      with ≥ 10 seeds; decide provider capacity (throttled hosted vs. small
+      local model) before the full grid. Provider capacity is the gating
+      external dependency; use `--from-prereg benchmarks/bfcl/prereg_bfcl_v3.json
+      --split test`.
 - Gate: reproducible scripts + artifact provenance.
+
+### Step 5 runbook (ready to execute when provider capacity is available)
+1. Start the AEGIS gateway against the chosen OpenAI-compatible backend.
+2. Generate direct + AEGIS arms with
+   `python benchmarks/bfcl/aegis_bfcl.py generate --model <id> --from-prereg
+   benchmarks/bfcl/prereg_bfcl_v3.json --split test --allow-overwrite`
+   (separate `BFCL_PROJECT_ROOT` per arm/seed).
+3. Score each category with `evaluate --from-prereg ...`; record the manifest's
+   `prereg_sha256`, model, seed, and per-category n/accuracy in artifacts.
+4. Do not rewrite the manifest/hash or touch the test split for tuning; tune only
+   on `train`/`cal`.
 
 ## Step 6 · M4 — Full ablation + paper artifacts
 - [ ] B2 placebo, B3 flat RAG, B4 GER, B5 full cognitive AEGIS.
 - [ ] Paired trace-clustered bootstrap + Holm–Bonferroni; Pareto plots; rewrite
       `docs/RESULTS.md` and `artifacts/kpis.json` with real numbers.
-- Gate: complete tables/CI + reproducible scripts.
+- Gate: complete tables/CI + reproducible scripts. (Offline synthetic headline
+  numbers stay labelled MockProvider mechanism results until this gate passes;
+  arms B2–B5 need implementations/harness wiring before the grid can run.)
 
 ## Explicitly deferred
 Langfuse/telemetry servers, agent frameworks, SWE-bench Docker, prefix-GRU,

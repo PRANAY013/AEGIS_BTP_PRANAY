@@ -49,6 +49,37 @@ benchmarks/bfcl/.venv/bin/python benchmarks/bfcl/aegis_bfcl.py evaluate \
 curl -s http://127.0.0.1:8080/stats
 ```
 
+## Preregistered multi-category split (Step 5)
+
+Generate/refresh the deterministic group-disjoint split manifest (offline, no
+API calls; run from the isolated venv so BFCL prompt files are available):
+
+```bash
+benchmarks/bfcl/.venv/bin/python benchmarks/bfcl/aegis_bfcl.py prereg \
+  --out benchmarks/bfcl/prereg_bfcl_v3.json --seed 42 --min-test 250
+```
+
+The committed manifest covers 1800 cases across 4 single-turn and 4 multi-turn
+categories: train=690, cal=385, test=725, `prereg_sha256 =
+1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`. Groups are
+sorted tool-function names (single-turn) or `involved_classes` (multi-turn),
+scoped per category, so no group crosses splits and every category appears in
+each split. Do not regenerate/edit the manifest after inspecting test results.
+
+Run only the preregistered test split:
+
+```bash
+benchmarks/bfcl/.venv/bin/python benchmarks/bfcl/aegis_bfcl.py generate \
+  --model <registered-model-id> \
+  --from-prereg benchmarks/bfcl/prereg_bfcl_v3.json --split test --allow-overwrite
+benchmarks/bfcl/.venv/bin/python benchmarks/bfcl/aegis_bfcl.py evaluate \
+  --model <registered-model-id> \
+  --from-prereg benchmarks/bfcl/prereg_bfcl_v3.json
+```
+
+`--test-category` on `generate`/`evaluate` also accepts a comma-separated list
+(e.g. `simple,multi_turn_base`). `--limit N` still works without a manifest.
+
 ## Notes
 - Use small `--limit` first (Groq free tier rate limits).
 - BFCL v3 category names are `simple`, `parallel`, `multiple`, `multi_turn_base`, etc. (no `simple_python`).

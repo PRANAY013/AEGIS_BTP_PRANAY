@@ -10,9 +10,9 @@ is treated as a real-world result.
 | Spec milestone | Status | Proof |
 |---|---|---|
 | **M1 · Gate-0 Correctness & Hygiene** | **Done** | `f092a75`, `998fa62`, `c0edc62`; 188 passed / 1 skipped offline (`pytest -o addopts=""`); `scripts/live_check.py` 6/6 on Groq before free-tier throttling; labelled oracle path + `--strict` fail-loud |
-| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (269 passed / 1 skipped as of 2026-12-31); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
+| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (274 passed / 1 skipped as of 2027-01-02); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
 | **M3 · ATP + GER Closed Loop** | **Core done (2026-12-30)** | Schema v2 + WAL additive migration (`SCHEMA_VERSION = 2`); `aegis/predictor.py` (WL/dyn/embedding prefix featurizer, multi-head logistic ATP, temperature + split-conformal, leakage audit); `aegis/experience.py` (partitioned cross-trace contrastive GER, fail-closed ≤96-token `LessonCompiler`; enforce-mode cache identity on enriched keys while span fingerprints stay pre-enrichment); `aegis/policy.py` trust tiers (deterministic Wilson-LCB agent promotion/quarantine; probation blocks exact small-origin hits, semantic cache, GER admission and down-routing). 300-trace Tier-B mock: leakage audit ok, ATP p95 ≈0.08 ms, gateway cognitive p95 ≈0.45–0.5 ms (budget 15 ms; tail is wall-clock/load-sensitive). Caveats: mock ECE_test 0.069 (CLI 0.05 gate not met, exits non-zero), conformal coverage 0.883 vs 0.90 nominal, GER admitted 25 traces / 4 distinct lessons (7 per-ingest upsert returns; other 275 traces hit the 25/agent cap). Mechanism check only — no real-model ATP/GER evidence until Steps 5–6. |
-| **M4 · Real-Benchmark Ablations & Paper** | **Smoke only** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. No ≥250-case test split, no ≥10-seed sweep on real benchmarks, no B0–B5 arms, no updated paper results. |
+| **M4 · Real-Benchmark Ablations & Paper** | **Smoke + prereg prep** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. Multi-category adapter + committed group-disjoint split manifest (`benchmarks/bfcl/prereg_bfcl_v3.json`, 1800 cases, 725-case test split, `prereg_sha256` committed) are ready. Still no ≥250-case live test-split run, no ≥10-seed real sweep, no B0–B5 arm results, no updated paper results. |
 
 So the honest step is: **Gate-0 complete; live plumbing proven; v2 research pillars and
 publication-grade evaluation still ahead.** The simple tool agent and BFCL v3 adapter are
@@ -20,7 +20,7 @@ working scaffolding for M4, not M4 itself.
 
 ## 2. What actually works (measured)
 
-- **Offline correctness suite:** **269 passed, 1 skipped** (hermetic env fixture in
+- **Offline correctness suite:** **274 passed, 1 skipped** (hermetic env fixture in
   `tests/conftest.py`), including M3 ATP/GER/reputation regressions.
 - **Offline synthetic benchmark:** `AEGIS_PROVIDER=mock ... aegis bench --n 300 --seed 42`
   reproduces the v1 shape: 93.41% cost saved, 0.9333 cache hit-rate, 0.2767 downroute
@@ -155,7 +155,7 @@ overhead budget cannot be attributed honestly.
   persisted `Decision`. Plane-A replay now uses each span's measured
   `cognitive_latency_ms` (no fixed overhead constant; median/timed-embed
   fallback only for legacy spans without decisions). Evidence: suite
-  **227 passed / 1 skipped** at that checkpoint (now **269 passed / 1 skipped**); 300-request Tier-B gateway run p95 overhead
+  **227 passed / 1 skipped** at that checkpoint (now **274 passed / 1 skipped**); 300-request Tier-B gateway run p95 overhead
   `0.113 ms` (mean `0.084 ms`, 0 budget overruns); offline bench headline
   unchanged (93.4146% mock mechanism savings, false-hit `0.0`, judge ECE
   `0.0012`); live checks: qwen `live_check.py` 6/6, mixed-family dual smoke
@@ -222,7 +222,7 @@ overhead budget cannot be attributed honestly.
   (9) de-flaked the wall-clock `budget_exceeded_count == 0` assertion to a ≤5%
   tail consistent with the p95 gate; (10) refreshed stale STATUS_AUDIT §2/§3 and
   README test-file count. Added `tests/test_reputation.py` plus gateway/compiler
-  regressions. Evidence: suite **255 passed / 1 skipped** at that checkpoint (now **269 passed /
+  regressions. Evidence: suite **255 passed / 1 skipped** at that checkpoint (now **274 passed /
   1 skipped**); bench deterministic KPIs bit-identical to golden (93.4146% / 0.9333 /
   false-hit 0.0 / judge ECE 0.0012).
 - **2026-12-31 — Consolidation pass (Micro-Builder plan, Steps 1–11 + 13).**
@@ -250,7 +250,7 @@ overhead budget cannot be attributed honestly.
   + judge eval; `embeddings` owns embedders + ANN; `predictor`/`experience`
   own ATP + GER. Tests updated to canonical import paths; duplicate/stale
   imports and unreferenced CLI imports removed. Evidence: suite **255 passed /
-  1 skipped** at that checkpoint (now **269 passed / 1 skipped**); bench
+  1 skipped** at that checkpoint (now **274 passed / 1 skipped**); bench
   deterministic KPIs bit-identical to golden (93.4146% / 0.9333 / false-hit 0.0 /
   judge ECE 0.0012); module map and README layout updated. `real_bench.py` remains
   separate (it is a second CLI-level pipeline over external JSONL) and `report`
@@ -276,7 +276,23 @@ overhead budget cannot be attributed honestly.
   and duplicate `_v`/`_wilson_ci`/`_nll`/`_SECURITY_FLAGS` wrappers removed;
   (11) wall-clock tests use generous budgets/smoke bounds while zero-budget
   escalation semantics remain deterministically tested. Evidence: suite
-  **269 passed / 1 skipped**; bench deterministic KPIs bit-identical to golden
+  **274 passed / 1 skipped**; bench deterministic KPIs bit-identical to golden
   (93.4146% / 0.9333 / false-hit 0.0 / judge ECE 0.00117725). Docs/counts refreshed
   across README/CHANGELOG/CONTRIBUTING/DESIGN/docs. Remaining honest caveats:
   wall-clock latency figures are host/load-dependent; M4 real-model ablations remain.
+- **2027-01-02 — Recheck + BFCL Step-5 preregistration prep.** Re-ran compileall,
+  the offline suite, and the seeded bench: **274 passed / 1 skipped**; deterministic
+  headline still bit-identical to golden (93.4146% / 0.9333 / false-hit 0.0 / judge
+  ECE 0.00117725; non-timing diffs 0). Extended `benchmarks/bfcl/aegis_bfcl.py`
+  for comma-separated categories on generate/evaluate, `--from-prereg --split`,
+  and an offline `prereg` command that builds per-category group-disjoint 40/20/40
+  splits (groups = sorted tool-function names for single-turn, involved_classes
+  for multi-turn; stable SHA-256 ordering). Committed
+  `benchmarks/bfcl/prereg_bfcl_v3.json`: 1800 cases, splits train=690 / cal=385 /
+  test=725 across `simple`, `parallel`, `multiple`, `parallel_multiple`,
+  `multi_turn_base`, `multi_turn_miss_func`, `multi_turn_miss_param`,
+  `multi_turn_long_context`; `prereg_sha256 =
+  1cfe9e2b5a60c58b5f59dc2c85510afc926b93afd459cb6f6032a979d45f351e`. Added
+  offline manifest/split tests. Still pending for M4: actual ≥250-case test-split
+  runs with a real provider and B0–B5 arm ablations (all offline/synthetic headline
+  numbers remain mechanism-only).

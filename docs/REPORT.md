@@ -33,7 +33,7 @@ LLM agents pay, per step, in three currencies: **money** (tokens), **latency** (
 - **A zero-runtime-LLM, local-first gateway.** Exact-match cache, verifier-gated semantic cache, heuristic + judge-gated cascade router, shadow-mode policy engine, fail-open — all local CPU.
 - **A split, honest eval loop.** Plane A (free, deterministic: cost/latency/safety/regression by replaying the decision layer over recorded traces) + Plane B (bounded quality via a distilled CPU judge evaluated against gold with calibration).
 - **A three-tier corpus discipline** that never pools mechanism (planted), headline (emergent-structure synthetic), and adversarial data, with every headline number carrying a 95% CI.
-- **A reproducible artifact:** ~8.6k LOC across 19 files (18 modules + `__init__.py`), 270 tests (269 passed, 1 skipped), one seeded command, numpy-only core.
+- **A reproducible artifact:** ~8.6k LOC across 19 files (18 modules + `__init__.py`), 275 tests (274 passed, 1 skipped), one seeded command, numpy-only core.
 
 **Positioning vs the author's Adobe work.** AEGIS is deliberately distinct from the author's Adobe/MHSC internship (an **LLM-driven, online** harness optimizer). AEGIS is **deterministic + local + graph-analytics with a zero-LLM eval loop**, and asks a different, falsifiable question (RQ1). Schema, harness, and methodology are re-derived from public sources; no Adobe IP is used.
 
@@ -124,7 +124,7 @@ The cache/replay key is the **full normalized request** (system + all messages +
 
 **Tech stack.** Python 3.11+; the core is **numpy-only** and runs fully offline. Optional extras are behind install flags and unit-tested against fakes: `.[serve]` (FastAPI HTTP gateway), `.[cache]` (Redis exact-cache store), `.[fast]` (hnswlib ANN), `.[embed]` (sentence-transformers), `.[graph]` (networkx/node2vec for the learned M3 ablation). Everything degrades gracefully — Redis falls back to memory, ANN falls back to brute force, Node2Vec falls back to a numpy n-gram embedding.
 
-**Scale.** ~8,627 LOC across 19 files (18 modules + `__init__.py`) in `aegis/` (13,212 LOC including `tests/`); 270 tests (269 passed, 1 skipped).
+**Scale.** ~8,633 LOC across 19 files (18 modules + `__init__.py`) in `aegis/` (13,321 LOC including `tests/`); 275 tests (274 passed, 1 skipped).
 
 **Key mechanisms.**
 
@@ -281,7 +281,7 @@ python -m aegis.cli mock  --n 200 --db run.sqlite   # generate + run a workload 
 python -m aegis.cli mine  --db run.sqlite           # mine policies + print the failure report
 python -m aegis.cli report --kpis artifacts/kpis.json --out artifacts/report.html
 python -m aegis.cli gateway --port 8080             # OpenAI-compatible gateway (needs .[serve])
-python -m pytest -q                                 # 270 tests (269 passed, 1 skipped)
+python -m pytest -q                                 # 275 tests (274 passed, 1 skipped)
 ```
 
 **Optional real-provider / real-embedding paths** (mechanism present, unit-tested against fakes):
