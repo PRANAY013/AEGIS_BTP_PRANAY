@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 import numpy as np
 
 from .policy import Policy, save_policies
-from .stats import jaccard_similarity
+from .metrics import jaccard_similarity
 from .schema import (
     ACTION_CACHE_ELIGIBLE,
     ACTION_PRUNE_RECOMMEND,

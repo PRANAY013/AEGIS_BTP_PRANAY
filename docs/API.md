@@ -201,7 +201,7 @@ compute_kpis(baseline_store, treatment_store, gateway_metrics=None,
 from aegis.config import AegisConfig
 from aegis.store import TraceStore
 from aegis.gateway import Gateway
-from aegis.mock_agent import MockAgent, run_workload
+from aegis.workload import MockAgent, run_workload
 from aegis.workload import generate_workload
 
 cfg = AegisConfig.load("aegis.toml")
@@ -224,8 +224,8 @@ print(res.cache_result, res.route_chosen, res.response.text, res.response.cost)
 
 ```python
 from aegis import miner
-from aegis.eval_plane_a import replay_decision_layer, safety_invariants
-from aegis.eval_plane_b import quality_eval
+from aegis.eval import replay_decision_layer, safety_invariants
+from aegis.eval import quality_eval
 
 policies = miner.run(store, cfg)               # -> cfg.policy_path
 rq1      = miner.compare_methods(store, cfg)

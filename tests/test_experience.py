@@ -25,7 +25,7 @@ from aegis.store import TraceStore
 
 
 def _fp(tools=None):
-    from aegis.normalize import toolset_fingerprint
+    from aegis.cache import toolset_fingerprint
     return toolset_fingerprint(tools or [])
 
 
@@ -166,3 +166,86 @@ def test_experience_save_load_roundtrip(tmp_path):
     exp2 = ExperienceStore.load(path)
     assert exp2.snapshot_sha256 == exp.snapshot_sha256
     assert [l.lesson_id for l in exp2.lessons] == [l.lesson_id for l in exp.lessons]
+
+
+# --------------------------------------------------------------- hardening (P1-2/P1-3/P2-6)
+def test_compile_lesson_pairs_keep_ids_aligned_with_texts():
+    exp = ExperienceStore()
+    good = ContrastiveLesson(
+        lesson_id="l1", namespace="default", toolset_fingerprint="fp",
+        schema_version=2, motif=("tool:calc",), positive_action="tool:calc",
+        negative_action="tool:search", support_pos=3, support_pos_success=3,
+        support_neg=2, support_neg_success=0, lcb=0.61, source_task_id="t1",
+        completed_at=1.0,
+    )
+    same_text = ContrastiveLesson(**{**good.__dict__, "lesson_id": "l2"})
+    distinct = ContrastiveLesson(**{**good.__dict__, "lesson_id": "l3",
+                                    "positive_action": "tool:calc"})
+    distinct.motif = ("tool:search",)
+    bad = ContrastiveLesson(**{**good.__dict__, "lesson_id": "bad",
+                               "positive_action": "sk-abcdef0123456789"})
+    pairs = exp.compile_lesson_pairs([bad, good, same_text, distinct])
+    # bad is dropped, duplicate text keeps first id, distinct stays aligned
+    assert [p[0] for p in pairs][0] == "l1"
+    assert len({p[1] for p in pairs}) == len(pairs)
+    assert "bad" not in [p[0] for p in pairs]
+    compiled = exp.compile_lessons([bad, good, same_text, distinct])
+    assert compiled == [p[1] for p in pairs]
+
+
+def test_load_recompiles_tampered_compiled_text(tmp_path):
+    import json
+
+    exp = ExperienceStore()
+    good = ContrastiveLesson(
+        lesson_id="l1", namespace="default", toolset_fingerprint="fp",
+        schema_version=2, motif=("tool:calc",), positive_action="tool:calc",
+        negative_action="tool:search", support_pos=3, support_pos_success=3,
+        support_neg=2, support_neg_success=0, lcb=0.61, source_task_id="t1",
+        completed_at=1.0,
+    )
+    good.compiled_text = exp.compiler.compile(good)
+    exp._upsert_lesson(good)
+    path = str(tmp_path / "exp.json")
+    exp.save(path)
+    payload = json.load(open(path))
+    payload["lessons"][0]["compiled_text"] = (
+        "[AEGIS_EXPERIENCE] a+=tool:calc EVIL_INJECTED_TEXT"
+    )
+    with open(path, "w") as fh:
+        json.dump(payload, fh)
+    loaded = ExperienceStore.load(path)
+    assert "EVIL" not in loaded.lessons[0].compiled_text
+    assert loaded.compiler.validate(loaded.lessons[0].compiled_text)
+    assert "EVIL" not in " ".join(loaded.compile_lessons(loaded.lessons))
+
+
+def test_lesson_embedding_matrix_is_memoized(tmp_path):
+    class _CountingEmb:
+        def __init__(self):
+            from aegis.embeddings import HashingEmbedder
+            self.inner = HashingEmbedder(dim=64)
+            self.dim = 64
+            self.calls = 0
+
+        def embed(self, text):
+            self.calls += 1
+            return self.inner.embed(text)
+
+    emb = _CountingEmb()
+    exp = ExperienceStore(embedder=emb)
+    good = ContrastiveLesson(
+        lesson_id="l1", namespace="default", toolset_fingerprint="fp",
+        schema_version=2, motif=("tool:calc", "tool:search"),
+        positive_action="tool:calc", negative_action="tool:search",
+        support_pos=3, support_pos_success=3, support_neg=2, support_neg_success=0,
+        lcb=0.61, source_task_id="t1", completed_at=1.0,
+    )
+    exp._lessons.append(good)
+    from aegis.schema import Span
+    prefix = [Span(span_id="p1", trace_id="q", kind=KIND_TOOL, tool_name="calc")]
+    exp.query(prefix, "x", toolset_fingerprint="fp", t=30.0, source_task_id="q")
+    calls_after_first = emb.calls
+    exp.query(prefix, "x", toolset_fingerprint="fp", t=30.0, source_task_id="q")
+    # Only the new query text is embedded; lesson vectors come from the cache.
+    assert emb.calls == calls_after_first + 1

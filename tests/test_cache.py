@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from aegis.ann import get_index
+from aegis.embeddings import get_index
 from aegis.cache import ExactCache, HeuristicVerifier, SemanticCache
 from aegis.config import AegisConfig
 from aegis.embeddings import get_embedder
@@ -96,7 +96,8 @@ def _semantic_cache(cfg=None):
     emb = get_embedder(cfg)
     idx = get_index(cfg, emb.dim)
     return SemanticCache(emb, idx, cfg.similarity_threshold, HeuristicVerifier(),
-                         ttl_s=cfg.cache_ttl_s), emb
+                         ttl_s=cfg.cache_ttl_s,
+                         max_entries=cfg.cache_max_entries), emb
 
 
 def test_semantic_empty_index_is_miss():
@@ -183,3 +184,55 @@ def test_exact_cache_redis_failure_is_loud(monkeypatch):
     cfg = AegisConfig(cache_store="redis", redis_url="redis://localhost:6379/0")
     with pytest.raises(RuntimeError, match="Redis is unavailable"):
         ExactCache(cfg)
+
+
+# --------------------------------------------------------------- hardening (P1-5/P2-3)
+def test_semantic_expired_entry_does_not_shadow_fresh_entry():
+    cfg = AegisConfig(cache_ttl_s=0.05)
+    sc, emb = _semantic_cache(cfg)
+    q = "What is the capital of France?"
+    sc.put(q, emb.embed(q), _resp("old"))
+    time.sleep(0.06)
+    sc.put(q, emb.embed(q), _resp("new"))
+    hit, resp, _sim, _matched, _vp = sc.lookup(q, emb.embed(q))
+    assert hit is True and resp is not None and resp.text == "new"
+
+
+def test_semantic_cache_capacity_eviction_and_compaction():
+    cfg = AegisConfig(cache_max_entries=2)
+    sc, emb = _semantic_cache(cfg)
+    for i in range(8):
+        q = f"question number {i} about topic {i * 7}"
+        sc.put(q, emb.embed(q), _resp(f"a{i}"))
+        assert len(sc) <= 2
+    assert len(sc) == 2
+    # The evicted early entries must not be served.
+    q_old = "question number 0 about topic 0"
+    hit, resp, _sim, _matched, _vp = sc.lookup(q_old, emb.embed(q_old))
+    assert hit is False and resp is None
+
+
+def test_semantic_lookup_is_bounded_to_scope_index():
+    from aegis.embeddings import BruteForceIndex, HashingEmbedder
+
+    class _SpyIndex(BruteForceIndex):
+        def __init__(self, dim):
+            super().__init__(dim)
+            self.queried = []
+
+        def query(self, vector, k=1):
+            self.queried.append(k)
+            return super().query(vector, k=k)
+
+    emb = HashingEmbedder(dim=64)
+    sc = SemanticCache(emb, _SpyIndex(64), 0.83, HeuristicVerifier())
+    for i in range(25):
+        q = f"other scope prompt {i}"
+        sc.put(q, emb.embed(q), _resp("other"), scope="other")
+    target = "What is the capital of France?"
+    sc.put(target, emb.embed(target), _resp("Paris"), scope="mine")
+    spy = sc._scope_indexes["mine"]
+    assert isinstance(spy, _SpyIndex)
+    hit, resp, _sim, _matched, _vp = sc.lookup(target, emb.embed(target), scope="mine")
+    assert hit is True and resp.text == "Paris"
+    assert spy.queried and spy.queried[-1] == 1

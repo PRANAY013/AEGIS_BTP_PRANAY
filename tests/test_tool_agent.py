@@ -8,7 +8,7 @@ from aegis.providers import ChatRequest, ChatResponse
 from aegis.schema import KIND_TOOL, OUTCOME_FAIL, OUTCOME_OK
 from aegis.store import TraceStore
 from aegis.tool_agent import ToolLoopAgent
-from aegis.tools import ToolSpec, calculator, default_tools, execute_tool, tool_schemas
+from aegis.tool_agent import ToolSpec, calculator, default_tools, execute_tool, tool_schemas
 
 
 class ScriptedProvider:

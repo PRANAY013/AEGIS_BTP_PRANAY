@@ -1,20 +1,14 @@
-"""M4 Plane A — FREE & deterministic evaluation (DESIGN.md §7 M4 / §11).
-
-Everything here is computed by REUSING recorded traces: no new generations, no
-LLM calls, no network. That is why it is legitimately "free money": the
-counterfactual cost/latency of a cache+route layer over an already-recorded
-workload is fully determined by the recorded requests and outputs. Plane A also
-asserts safety invariants and detects harness regressions via a *normalized*
-trajectory diff (provider outputs are not byte-reproducible, DESIGN.md §11.8).
-"""
+"""M4 evaluation planes — free deterministic replay (plane A) and bounded quality/false-hit (plane B)."""
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 
+from .cache import HeuristicVerifier
 from .embeddings import get_embedder
+from .providers import ChatRequest, canonical_answer, content_to_text, get_provider
 from .schema import (
     FLAG_HALLUCINATED_TOOL,
     FLAG_LOOP,
@@ -302,4 +296,166 @@ def harness_regression(store_a, store_b, tolerance: float = 0.0) -> dict:
         "n_regressed": len(regressions),
         "regressions": regressions,
         "unpaired": abs(len(ids_a) - len(ids_b)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Plane B — bounded quality + false-hit evaluation
+# ---------------------------------------------------------------------------
+
+
+class TaskOracle:
+    """Pluggable grader: ``score(item, response_text) -> (passed, details)``.
+
+    A real deployment MUST provide an oracle matched to the benchmark (JSON
+    schema/tool AST check, sandboxed code execution, exact match, etc.). There
+    is deliberately no default that inspects mock-only ``::DEGRADED`` markers
+    for real providers.
+    """
+
+    def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
+        raise NotImplementedError
+
+
+def _messages_for(item: Any) -> list[dict]:
+    """Full chat messages for an eval item (preserving multi-turn context)."""
+    if isinstance(item, dict):
+        msgs = item.get("messages")
+        if isinstance(msgs, list) and msgs:
+            return [m for m in msgs if isinstance(m, dict)]
+    return [{"role": "user", "content": _prompt_str(item)}]
+
+
+class MockOracle(TaskOracle):
+    """Exact oracle for the deterministic MockProvider (unit tests / offline bench)."""
+
+    def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
+        from .providers import prompt_text
+
+        expected = canonical_answer(prompt_text(ChatRequest(
+            model="mock-oracle", messages=_messages_for(item)
+        )))
+        passed = response_text == expected
+        return passed, {"expected": expected}
+
+
+class ExactMatchOracle(TaskOracle):
+    """Compare the response text against an expected answer on the item."""
+
+    def score(self, item: Any, response_text: str) -> tuple[bool, dict]:
+        expected = None
+        if isinstance(item, dict):
+            expected = item.get("expected") or item.get("answer")
+        passed = expected is not None and response_text.strip() == str(expected).strip()
+        return passed, {"expected": expected}
+
+
+def _prompt_str(item: Any) -> str:
+    """Normalize a scenario/prompt item to a single prompt string."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        direct = item.get("prompt") or item.get("text") or item.get("input")
+        if direct:
+            return str(direct)
+        msgs = item.get("messages")
+        if isinstance(msgs, list) and msgs:
+            for m in reversed(msgs):
+                if isinstance(m, dict) and m.get("role") in ("user", "human"):
+                    text = content_to_text(m.get("content"))
+                    if text:
+                        return text
+    return str(item) if not isinstance(item, dict) else ""
+
+
+def _generate(provider, model: str, item: Any) -> str:
+    req = ChatRequest(model=model, messages=_messages_for(item))
+    return provider.complete(req).text
+
+
+def quality_eval(scenarios_or_prompts, config, provider=None, oracle: Optional[TaskOracle] = None) -> dict:
+    """Measure the quality delta of down-routing: generate on small AND large.
+
+    Grades each answer through a pluggable :class:`TaskOracle`. Only the mock
+    provider gets the built-in exact :class:`MockOracle`; any real provider must
+    pass an explicit oracle (otherwise this raises instead of silently reporting
+    a bogus ``0.0`` quality delta via mock-only markers).
+    """
+    provider = provider or get_provider(config)
+    if oracle is None:
+        if getattr(config, "provider", "mock") != "mock":
+            raise RuntimeError(
+                f"quality_eval requires an explicit TaskOracle for provider "
+                f"{getattr(config, 'provider', None)!r}; refusing mock ::DEGRADED grading"
+            )
+        oracle = MockOracle()
+    elif not isinstance(oracle, TaskOracle) and not hasattr(oracle, "score"):
+        raise TypeError("oracle must implement score(item, response_text) -> (passed, details)")
+
+    small_model = getattr(config, "small_model", "mock-small")
+    large_model = getattr(config, "large_model", "mock-large")
+
+    small_correct: list[int] = []
+    large_correct: list[int] = []
+    degradations: list[int] = []
+    for item in scenarios_or_prompts:
+        s_text = _generate(provider, small_model, item)
+        l_text = _generate(provider, large_model, item)
+        s_lab = int(bool(oracle.score(item, s_text)[0]))
+        l_lab = int(bool(oracle.score(item, l_text)[0]))
+        small_correct.append(s_lab)
+        large_correct.append(l_lab)
+        degradations.append(int(l_lab == 1 and s_lab == 0))
+
+    n = len(degradations)
+    return {
+        "n": n,
+        "downroute_quality_delta": (sum(degradations) / n) if n else 0.0,
+        "small_correct_rate": (sum(small_correct) / n) if n else 0.0,
+        "large_correct_rate": (sum(large_correct) / n) if n else 0.0,
+        "small_correct": small_correct,
+        "large_correct": large_correct,
+        "degradations": degradations,
+        "oracle": type(oracle).__name__,
+    }
+
+
+def _run_verifier(verifier, a: str, b: str) -> bool:
+    if hasattr(verifier, "verify"):
+        return bool(verifier.verify(a, b))
+    return bool(verifier(a, b))
+
+
+def false_hit_eval(pairs, config, verifier=None) -> dict:
+    """Measure the semantic cache's correctness risk on adversarial pairs.
+
+    `pairs` = list[(promptA, promptB, same_answer: bool)]. A HIT is served when
+    cosine sim >= threshold AND the verifier passes; a FALSE HIT is a served hit
+    where the true answers differ (`same_answer is False`). `false_hit_rate` is
+    reported over served hits -- the KPI that quantifies cache correctness risk.
+    """
+    embedder = get_embedder(config)
+    threshold = float(getattr(config, "similarity_threshold", 0.83))
+    verifier = verifier if verifier is not None else HeuristicVerifier()
+
+    hits = 0
+    false_hits: list[tuple] = []
+    n = 0
+    for a, b, same in pairs:
+        n += 1
+        va = np.asarray(embedder.embed(a), dtype=np.float32).reshape(-1)
+        vb = np.asarray(embedder.embed(b), dtype=np.float32).reshape(-1)
+        sim = float(va @ vb)  # embeddings are L2-normalized -> cosine
+        if sim >= threshold and _run_verifier(verifier, a, b):
+            hits += 1
+            if not same:
+                false_hits.append((a, b))
+
+    return {
+        "n": n,
+        "hits": int(hits),
+        "false_hits_count": int(len(false_hits)),
+        "hit_rate": (hits / n) if n else 0.0,
+        "false_hit_rate": (len(false_hits) / hits) if hits else 0.0,
+        "false_hits": false_hits,
     }

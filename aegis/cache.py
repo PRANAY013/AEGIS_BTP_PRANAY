@@ -14,16 +14,17 @@ Redis is unavailable rather than silently degrading to per-process memory.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
 from collections import Counter, OrderedDict
 from dataclasses import asdict
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
-from .normalize import toolset_fingerprint
-from .providers import ChatResponse
+from .providers import ChatResponse, content_to_text
 from .schema import new_id
 
 # --- minimal-pair guard patterns -------------------------------------------
@@ -99,6 +100,9 @@ class ExactCache:
         self.ttl_s = float(getattr(config, "cache_ttl_s", 3600.0))
         self.max_entries = int(getattr(config, "cache_max_entries", 10000))
         self._mem: "OrderedDict[str, tuple[ChatResponse, float]]" = OrderedDict()
+        # Optional request embeddings paired with exact entries so an exact hit
+        # never has to re-embed the prompt for recording/replay.
+        self._embeddings: "dict[str, list[float]]" = {}
         self._redis = None
         if getattr(config, "cache_store", "memory") == "redis":
             self._redis = self._try_redis(getattr(config, "redis_url", ""))
@@ -139,19 +143,40 @@ class ExactCache:
         resp, ts = item
         if self.ttl_s > 0 and (time.time() - ts) > self.ttl_s:
             del self._mem[key]  # expired
+            self._embeddings.pop(key, None)
             return None
         self._mem.move_to_end(key)  # LRU touch
         return resp
 
-    def put(self, key: str, resp: ChatResponse) -> None:
+    def embedding_for(self, key: str) -> Optional[list[float]]:
+        """Stored request embedding for ``key`` (if still live), else None."""
+        if self._redis is not None:
+            return None
+        item = self._mem.get(key)
+        if item is None:
+            return None
+        if self.ttl_s > 0 and (time.time() - item[1]) > self.ttl_s:
+            del self._mem[key]
+            self._embeddings.pop(key, None)
+            return None
+        return self._embeddings.get(key)
+
+    def put(self, key: str, resp: ChatResponse,
+            embedding: Optional[list[float]] = None) -> None:
         if self._redis is not None:
             ttl = max(1, int(self.ttl_s)) if self.ttl_s > 0 else None
             self._redis.set(f"aegis:exact:{key}", self._to_json(resp), ex=ttl)
             return
         self._mem[key] = (resp, time.time())
         self._mem.move_to_end(key)
+        if embedding is not None:
+            self._embeddings[key] = list(embedding)
+        else:
+            self._embeddings.pop(key, None)
         while len(self._mem) > self.max_entries:
-            self._mem.popitem(last=False)  # evict LRU
+            old_key, _ = next(iter(self._mem.items()))
+            self._mem.pop(old_key)
+            self._embeddings.pop(old_key, None)
 
     def __len__(self) -> int:
         return len(self._mem)
@@ -162,30 +187,91 @@ class SemanticCache:
 
     A lookup is a hit only when the top-1 neighbour clears the similarity
     threshold AND the verifier confirms the two prompts are a true match. Entries
-    carry a timestamp so an expired top-1 is treated as a miss (the brute-force
-    index has no delete, so TTL is enforced on read).
+    carry a timestamp so an expired candidate is deleted and the search continues
+    to the next live candidate. Each isolation scope has its own bounded ANN
+    index, so a lookup never scans vectors belonging to other scopes.
     """
 
     def __init__(self, embedder, index, threshold: float, verifier: HeuristicVerifier,
-                 ttl_s: float = 3600.0):
+                 ttl_s: float = 3600.0, max_entries: int = 10000):
         self.embedder = embedder
+        # ``index`` is the template/index for scope=None; other scopes lazily
+        # get an index of the same implementation.
         self.index = index
+        self._index_cls = index.__class__
+        self._scope_indexes: "dict[Optional[str], object]" = {}
+        self._scope_counts: "dict[Optional[str], int]" = {}
         self.threshold = float(threshold)
         self.verifier = verifier
         self.ttl_s = float(ttl_s)
-        self._entries: dict[str, dict] = {}  # id -> {query, resp, ts, scope}
+        self.max_entries = int(max_entries)
+        self.dim = int(getattr(embedder, "dim", 0) or 0)
+        self._entries: "OrderedDict[str, dict]" = OrderedDict()  # LRU order
+        self._evicted = 0
+
+    def _index_for(self, scope: Optional[str]):
+        idx = self._scope_indexes.get(scope)
+        if idx is None:
+            idx = self.index if scope is None else self._index_cls(dim=self.dim)
+            self._scope_indexes[scope] = idx
+        return idx
+
+    def _rebuild_index(self) -> None:
+        """Rebuild per-scope ANN indexes from live entries (drops evicted ids)."""
+        self._scope_indexes = {}
+        self._scope_counts = {}
+        self._evicted = 0
+        dim = self.dim or (len(next(iter(self._entries.values()))["embedding"])
+                           if self._entries else 0)
+        if dim <= 0:
+            return
+        self.dim = dim
+        # Each scope gets a fresh index; scope=None keeps the public ``.index``.
+        for entry_id, entry in self._entries.items():
+            scope = entry.get("scope")
+            idx = self._scope_indexes.get(scope)
+            if idx is None:
+                idx = self._index_cls(dim=dim)
+                self._scope_indexes[scope] = idx
+                if scope is None:
+                    self.index = idx
+            idx.add(entry_id, entry["embedding"])
+            self._scope_counts[scope] = self._scope_counts.get(scope, 0) + 1
+
+    def _maybe_compact(self) -> None:
+        if not self._entries:
+            self._rebuild_index()
+            return
+        if self._evicted >= max(1, self.max_entries):
+            self._rebuild_index()
+
+    def _drop(self, entry_id: str) -> None:
+        entry = self._entries.pop(entry_id, None)
+        if entry is not None:
+            scope = entry.get("scope")
+            self._scope_counts[scope] = max(0, self._scope_counts.get(scope, 0) - 1)
+            self._evicted += 1
 
     def put(self, semantic_text: str, embedding: np.ndarray, resp: ChatResponse,
             scope: Optional[str] = None, tools: Optional[list] = None) -> None:
         entry_id = new_id("sc_")
-        self.index.add(entry_id, np.asarray(embedding, dtype=np.float32))
+        vec = np.asarray(embedding, dtype=np.float32)
+        if not self.dim and vec.ndim == 1:
+            self.dim = int(vec.shape[0])
+        self._index_for(scope).add(entry_id, vec)
         self._entries[entry_id] = {
             "query": semantic_text,
             "resp": resp,
             "ts": time.time(),
             "scope": scope,
             "tools": tools or [],
+            "embedding": vec.copy(),
         }
+        self._scope_counts[scope] = self._scope_counts.get(scope, 0) + 1
+        while self.max_entries > 0 and len(self._entries) > self.max_entries:
+            old_id, _ = next(iter(self._entries.items()))
+            self._drop(old_id)  # evict LRU
+        self._maybe_compact()
 
     def lookup(self, semantic_text: str, embedding: np.ndarray,
                scope: Optional[str] = None, tools: Optional[list] = None,
@@ -197,23 +283,32 @@ class SemanticCache:
         The verifier additionally checks the canonical tool-schema fingerprint.
         If ``timings`` is given, accumulates ``ann_ms`` and ``verify_ms`` stages.
         """
-        total = len(self._entries)
-        if total == 0:
+        if not self._entries or self._scope_counts.get(scope, 0) <= 0:
             return (False, None, 0.0, None, None)
+        idx = self._index_for(scope)
         t_ann = time.perf_counter()
-        candidates = self.index.query(np.asarray(embedding, dtype=np.float32), k=total)
+        index_total = (len(idx) if hasattr(idx, "__len__")
+                       else self._scope_counts.get(scope, 0))
+        candidates = idx.query(
+            np.asarray(embedding, dtype=np.float32),
+            k=max(1, int(index_total)),
+        )
         if timings is not None:
             timings["ann_ms"] = timings.get("ann_ms", 0.0) + (time.perf_counter() - t_ann) * 1000.0
+        now = time.time()
+        dirty = False
         for entry_id, sim in candidates:
             entry = self._entries.get(entry_id)
-            if entry is None:
+            if entry is None or entry.get("scope") != scope:
                 continue
-            if entry.get("scope") != scope:
+            if self.ttl_s > 0 and (now - entry["ts"]) > self.ttl_s:
+                self._drop(entry_id)  # expired: delete and keep searching
+                dirty = True
                 continue
-            if self.ttl_s > 0 and (time.time() - entry["ts"]) > self.ttl_s:
-                return (False, None, float(sim), entry["query"], None)  # expired
             matched_query = entry["query"]
             if sim < self.threshold:
+                if dirty:
+                    self._maybe_compact()
                 return (False, None, float(sim), matched_query, None)
             t_ver = time.perf_counter()
             try:
@@ -230,10 +325,136 @@ class SemanticCache:
                         timings.get("verify_ms", 0.0) + (time.perf_counter() - t_ver) * 1000.0
                     )
             if not ok:
+                if dirty:
+                    self._maybe_compact()
                 return (False, None, float(sim), matched_query, False)
+            self._entries.move_to_end(entry_id)
+            if dirty:
+                self._maybe_compact()
             return (True, entry["resp"], float(sim), matched_query, True)
+        if dirty:
+            self._maybe_compact()
         # No entry in this isolation scope.
         return (False, None, 0.0, None, None)
 
     def __len__(self) -> int:
         return len(self._entries)
+
+
+# ---------------------------------------------------------------------------
+# Request normalization + canonical cache/replay keys
+# ---------------------------------------------------------------------------
+def _stable_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _hash(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+# decoding params that affect the output and therefore the cache identity
+_PARAM_KEYS = (
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "stop",
+    "response_format",
+    "seed",
+    "tool_choice",
+    "reasoning_effort",
+)
+
+# Defaults for params absent from a dict request, mirroring ChatRequest
+# defaults so dict and ChatRequest forms fingerprint identically. A key
+# present with value None is kept as None (only *missing* keys default).
+_PARAM_DEFAULTS = {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "max_tokens": 512,
+    "stop": None,
+    "response_format": None,
+    "seed": None,
+    "tool_choice": None,
+    "reasoning_effort": None,
+}
+
+
+def _getter(request: Any):
+    if isinstance(request, dict):
+        return request.get
+    return lambda k, default=None: getattr(request, k, default)
+
+
+def toolset_fingerprint(tools: Any) -> str:
+    """Stable fingerprint of the tool schema (part of every cache identity)."""
+    return _hash(_stable_json(tools or []))[:32]
+
+
+def _request_view(request: Any, include_model: bool, include_seed: bool) -> dict:
+    """Build a canonical dict view of a ChatRequest-like object or dict."""
+    get = _getter(request)
+    view: dict[str, Any] = {
+        "messages": get("messages", []) or [],
+        "tools": get("tools", []) or [],
+        "toolset_fingerprint": toolset_fingerprint(get("tools", []) or []),
+    }
+    for k in _PARAM_KEYS:
+        if k == "seed" and not include_seed:
+            continue
+        view[k] = get(k, _PARAM_DEFAULTS[k])
+    if include_model:
+        view["model"] = get("model", None)
+    return view
+
+
+def exact_key(request: Any, *, namespace: str = "", agent_id: str = "") -> str:
+    """Hash of the full normalized request + isolation scope (safe exact key)."""
+    view = _request_view(request, include_model=True, include_seed=True)
+    view["namespace"] = namespace
+    view["agent_id"] = agent_id
+    return _hash(_stable_json(view))
+
+
+def cache_scope(request: Any, *, namespace: str = "", agent_id: str = "") -> str:
+    """Isolation key for semantic cache entries.
+
+    Includes namespace, agent identity, toolset fingerprint, requested model
+    (or the gateway's explicit ``"auto"`` sentinel), response format, and every
+    decoding parameter -- never just the embedded text.
+    """
+    get = _getter(request)
+    scope = {
+        "namespace": namespace,
+        "agent_id": agent_id,
+        "toolset_fingerprint": toolset_fingerprint(get("tools", []) or []),
+        "model": get("model", None),
+    }
+    for k in _PARAM_KEYS:
+        scope[k] = get(k, _PARAM_DEFAULTS[k])
+    return _hash(_stable_json(scope))
+
+
+def request_fingerprint(request: Any) -> str:
+    """Hash excluding model + seed (semantic / cross-model grouping key)."""
+    return _hash(_stable_json(_request_view(request, include_model=False, include_seed=False)))
+
+
+def semantic_text(request: Any) -> str:
+    """Concatenate system + user (+ tool) message content for embedding."""
+    if isinstance(request, dict):
+        messages = request.get("messages", []) or []
+    else:
+        messages = getattr(request, "messages", []) or []
+    parts: list[str] = []
+    for m in messages:
+        if isinstance(m, dict):
+            role = m.get("role", "")
+            content = content_to_text(m.get("content"))
+            if not content and m.get("tool_calls"):
+                content = _stable_json(m["tool_calls"])
+        else:
+            role = getattr(m, "role", "")
+            content = content_to_text(getattr(m, "content", ""))
+        if content:
+            parts.append(f"{role}: {content}")
+    return "\n".join(parts).strip()

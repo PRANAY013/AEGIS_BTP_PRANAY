@@ -20,11 +20,15 @@ from typing import Optional
 
 import numpy as np
 
-from . import stats
 from .embeddings import get_embedder
 from .providers import ChatRequest, get_provider
-from .stats import (
-    conformal_prediction_set, conformal_quantile, grouped_split_three,
+from .metrics import (
+    binary_nll,
+    cohen_kappa,
+    conformal_prediction_set,
+    conformal_quantile,
+    expected_calibration_error,
+    grouped_split_three,
     sigmoid as _sigmoid,
 )
 
@@ -102,10 +106,6 @@ class DistilledJudge:
     def _scaled_probs(self, z: np.ndarray) -> np.ndarray:
         return _sigmoid(z / max(float(self.temperature), 1e-6))
 
-    @staticmethod
-    def _nll(z: np.ndarray, y: np.ndarray, temperature: float) -> float:
-        return stats.binary_nll(z, y, temperature)
-
     def fit_temperature(self, texts: list[str], labels: list[int]) -> float:
         """Fit scalar temperature T on a calibration split by minimizing NLL.
 
@@ -125,23 +125,23 @@ class DistilledJudge:
         z = self._logits(x)
         lo_t, hi_t = 0.05, 20.0
         grid = np.exp(np.linspace(np.log(lo_t), np.log(hi_t), 121))
-        vals = [self._nll(z, y, t) for t in grid]
+        vals = [binary_nll(z, y, t) for t in grid]
         best = int(np.argmin(vals))
         lo = float(grid[max(0, best - 1)])
         hi = float(grid[min(len(grid) - 1, best + 1)])
         gr = (math.sqrt(5.0) - 1.0) / 2.0
         c = hi - gr * (hi - lo)
         d = lo + gr * (hi - lo)
-        fc, fd = self._nll(z, y, c), self._nll(z, y, d)
+        fc, fd = binary_nll(z, y, c), binary_nll(z, y, d)
         for _ in range(30):
             if fc < fd:
                 hi, d, fd = d, c, fc
                 c = hi - gr * (hi - lo)
-                fc = self._nll(z, y, c)
+                fc = binary_nll(z, y, c)
             else:
                 lo, c, fc = c, d, fd
                 d = lo + gr * (hi - lo)
-                fd = self._nll(z, y, d)
+                fd = binary_nll(z, y, d)
         self.temperature = float(min(max((lo + hi) / 2.0, lo_t), hi_t))
         return self.temperature
 
@@ -168,7 +168,7 @@ class DistilledJudge:
         p = np.asarray(self.score_batch(texts), dtype=float)
         y = np.asarray(list(labels), dtype=float)
         brier = float(np.mean((p - y) ** 2))
-        return {"ece": stats.expected_calibration_error(p, y, bins),
+        return {"ece": expected_calibration_error(p, y, bins),
                 "brier": brier}
 
 
@@ -217,9 +217,9 @@ def three_way_eval(student_preds: list[int], teacher_preds: list[int],
     student-vs-teacher is a diagnostic only (never the reported quality number).
     """
     return {
-        "kappa_student_gold": stats.cohen_kappa(student_preds, gold),
-        "kappa_teacher_gold": stats.cohen_kappa(teacher_preds, gold),
-        "kappa_student_teacher": stats.cohen_kappa(student_preds, teacher_preds),
+        "kappa_student_gold": cohen_kappa(student_preds, gold),
+        "kappa_teacher_gold": cohen_kappa(teacher_preds, gold),
+        "kappa_student_teacher": cohen_kappa(student_preds, teacher_preds),
     }
 
 

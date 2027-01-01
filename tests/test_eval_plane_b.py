@@ -1,4 +1,4 @@
-"""Unit tests for aegis.eval_plane_b — bounded quality + false-hit eval (mock)."""
+"""Unit tests for aegis.eval — bounded quality + false-hit eval (mock)."""
 from __future__ import annotations
 
 import dataclasses
@@ -6,7 +6,7 @@ import dataclasses
 import pytest
 
 from aegis.config import AegisConfig
-from aegis.eval_plane_b import (
+from aegis.eval import (
     ExactMatchOracle,
     MockOracle,
     TaskOracle,

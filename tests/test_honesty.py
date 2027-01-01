@@ -7,9 +7,9 @@ import json
 
 from aegis.cache import HeuristicVerifier
 from aegis.config import AegisConfig
-from aegis.eval_plane_a import replay_decision_layer
-from aegis.eval_plane_b import false_hit_eval
-from aegis.gold import gold_label, load_gold
+from aegis.eval import replay_decision_layer
+from aegis.eval import false_hit_eval
+from aegis.judge import gold_label, load_gold
 from aegis.workload import adversarial_pairs, generate_tier_b
 
 
@@ -60,7 +60,7 @@ def test_gold_label_loader_and_fallback(tmp_path):
 
 def test_latency_break_even_reported(tmp_path):
     from aegis.gateway import Gateway
-    from aegis.mock_agent import MockAgent, run_workload
+    from aegis.workload import MockAgent, run_workload
     from aegis.store import TraceStore
     import dataclasses
 

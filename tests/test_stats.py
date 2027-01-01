@@ -1,9 +1,9 @@
-"""Unit tests for aegis.stats — known cases with closed-form answers."""
+"""Unit tests for aegis.metrics — known cases with closed-form answers."""
 from __future__ import annotations
 
 import math
 
-from aegis import stats
+import aegis.metrics as stats
 
 
 def test_bootstrap_ci_constant_data():

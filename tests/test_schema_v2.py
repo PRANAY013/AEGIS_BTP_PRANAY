@@ -5,7 +5,7 @@ import sqlite3
 
 from aegis.config import AegisConfig
 from aegis.gateway import Gateway, build_app
-from aegis.normalize import request_fingerprint
+from aegis.cache import request_fingerprint
 from aegis.policy import Policy, PolicyDecision, PolicyEngine
 from aegis.schema import (
     ACTION_ENRICH,

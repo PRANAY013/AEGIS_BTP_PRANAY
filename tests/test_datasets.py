@@ -14,7 +14,7 @@ import os
 import pytest
 
 from aegis.config import AegisConfig
-from aegis.datasets import (
+from aegis.workload import (
     TIER_REAL,
     corpus_stats,
     llm_items,
@@ -152,7 +152,7 @@ def test_run_corpus_bench_fails_before_calls_without_oracle(tmp_path):
 
 
 def test_exact_oracle_rejects_unlabeled_items_before_calls(tmp_path):
-    from aegis.eval_plane_b import ExactMatchOracle
+    from aegis.eval import ExactMatchOracle
 
     scenarios = load_trace_corpus(_SAMPLE)
     cfg = dataclasses.replace(
@@ -167,7 +167,7 @@ def test_exact_oracle_rejects_unlabeled_items_before_calls(tmp_path):
 
 
 def test_run_corpus_bench_accepts_explicit_oracle_offline(tmp_path):
-    from aegis.eval_plane_b import ExactMatchOracle
+    from aegis.eval import ExactMatchOracle
 
     scenarios = load_trace_corpus(_SAMPLE)
     cfg = dataclasses.replace(

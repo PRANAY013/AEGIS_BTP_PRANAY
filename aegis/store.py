@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS decisions (
 CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id);
 CREATE INDEX IF NOT EXISTS idx_edges_trace ON edges(trace_id);
 CREATE INDEX IF NOT EXISTS idx_spans_exact ON spans(exact_key);
+CREATE INDEX IF NOT EXISTS idx_traces_agent ON traces(agent_id, ended_at);
 """
 
 # Additive migrations: v1 -> v2, preserving all v1 rows and old column order.

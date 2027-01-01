@@ -6,8 +6,8 @@ and *how significance is established*. The actual results are in
 [RESULTS.md](RESULTS.md); this file explains why those results are trustworthy.
 
 Design references: DESIGN.md §2 (research questions), §11 (methodology), §12 (KPIs),
-§16–18 (originality, risks, stretch goals). Code references: `aegis/eval_plane_a.py`,
-`aegis/eval_plane_b.py`, `aegis/stats.py`, `aegis/metrics.py`, `aegis/workload.py`,
+§16–18 (originality, risks, stretch goals). Code references: `aegis/eval.py`,
+`aegis/eval.py`, `aegis/metrics.py`, `aegis/metrics.py`, `aegis/workload.py`,
 `aegis/miner.py`.
 
 ---
@@ -29,8 +29,8 @@ measured honestly.
 - **RQ2 (efficiency).** On real trace workloads, how much end-to-end **cost** and
   **latency** does a safe-by-default semantic cache + cascade router save, and at
   what measured **false-hit** and **mis-route** cost? Implemented in
-  `aegis/eval_plane_a.py::replay_decision_layer` (cost/latency) and
-  `aegis/eval_plane_b.py::false_hit_eval` / `quality_eval`.
+  `aegis/eval.py::replay_decision_layer` (cost/latency) and
+  `aegis/eval.py::false_hit_eval` / `quality_eval`.
 
 - **RQ3 (eval).** How much task-quality signal does a **distilled CPU judge**
   preserve *relative to human-style gold* (not merely relative to its noisy LLM
@@ -95,7 +95,7 @@ is the "no grading your own homework" rule from DESIGN.md §7 M0.
 To validate AEGIS on real tool calls (not only mock scripted prompts), the repo
 includes a minimal in-repo loop:
 
-- `aegis/tools.py` — deterministic local tools (`calculator`, `lookup_fact`, `utc_clock`) with JSON schemas.
+- `aegis/tool_agent.py` — deterministic local tools (`calculator`, `lookup_fact`, `utc_clock`) with JSON schemas.
 - `aegis/tool_agent.py` — `ToolLoopAgent` runs `Gateway.chat` in a max-step loop, executes returned `tool_calls`, appends tool results, and records tool spans.
 - `scripts/tool_agent_live.py` — live Groq smoke run proving a real model can call a tool through AEGIS and return a final answer.
 
@@ -106,7 +106,7 @@ For external benchmarking, the preferred first harness is **BFCL v3** (`bfcl-eva
 
 Run small subsets first (`--limit`) due to Groq free-tier limits. See `docs/AGENT_AND_BFCL.md` and `benchmarks/bfcl/README.md` for the full rationale/commands.
 
-## 5. Statistical protocol — what `aegis/stats.py` implements (DESIGN.md §11.4)
+## 5. Statistical protocol — what `aegis/metrics.py` implements (DESIGN.md §11.4)
 
 Every headline KPI ships with uncertainty, computed in **pure numpy** (no
 scipy/statsmodels), deterministic given a seed so a benchmark reproduces exactly.
@@ -158,7 +158,7 @@ accurate but overconfident is unsafe as a gate.
 ## 7. Honest latency & false-hit measurement (DESIGN.md §11.8, §9.3)
 
 ### Latency — never "excluding embedding"
-`eval_plane_a.replay_decision_layer` reports **end-to-end** latency:
+`eval.replay_decision_layer` reports **end-to-end** latency:
 - A **hit** pays the span's **measured** control-plane overhead
   (`Decision.cognitive_latency_ms`: norm + embed + ANN + verify + route, recorded
   by the gateway at runtime) and skips generation.
@@ -173,7 +173,7 @@ measured overhead in the same store, or a locally timed embed — never a fixed
 constant. Measured p95 on the offline Tier-B run: ≈ 0.09–0.11 ms.)
 
 ### False-hit rate — adversarial gate, non-circular by construction
-`eval_plane_b.false_hit_eval` runs the Tier-C adversarial minimal pairs through the
+`eval.false_hit_eval` runs the Tier-C adversarial minimal pairs through the
 *same* gate as production: cosine `sim >= threshold` **and** the minimal-pair
 verifier (`cache.HeuristicVerifier`, which blocks on number/negation/entity diffs
 and — since the H3 upgrade — the ordered token sequence, so word-order swaps like

@@ -8,17 +8,11 @@ import dataclasses
 
 import pytest
 
-from aegis.cli import (
-    _grouped_split,
-    _grouped_split_three,
-    _judge_eval,
-    _offline_mock_config,
-    _prompt_groups_from_scenarios,
-    _prompts_from_scenarios,
-    main,
-)
+from aegis.cli import _offline_mock_config, main
 from aegis.config import AegisConfig
-from aegis.workload import generate_tier_b
+from aegis.judge import judge_eval
+from aegis.metrics import grouped_split_three, grouped_split_two
+from aegis.workload import generate_tier_b, llm_prompts, prompt_groups
 
 
 def test_bench_end_to_end(tmp_path):
@@ -77,17 +71,17 @@ def test_bench_is_reproducible(tmp_path):
 
 def test_grouped_split_keeps_prompt_groups_together():
     groups = ["g1", "g1", "g2", "g2", "g3", "g3", "g4", "g4", "g5", "g5"]
-    dev, test = _grouped_split(groups, seed=7)
+    dev, test = grouped_split_two(groups, seed=7)
     assert dev and test
     assert set(groups[i] for i in dev).isdisjoint({groups[i] for i in test})
     assert sorted(dev + test) == list(range(len(groups)))
-    assert _grouped_split(groups, seed=7) == (dev, test)
+    assert grouped_split_two(groups, seed=7) == (dev, test)
 
 
 def test_grouped_split_three_is_group_disjoint_and_stratified():
     groups = [f"g{i % 20}" for i in range(200)]
     labels = [i % 2 for i in range(200)]
-    tr, cal, te = _grouped_split_three(groups, labels=labels, seed=42)
+    tr, cal, te = grouped_split_three(groups, labels=labels, seed=42)
     assert set(groups[i] for i in tr).isdisjoint({groups[i] for i in cal})
     assert set(groups[i] for i in tr).isdisjoint({groups[i] for i in te})
     assert set(groups[i] for i in cal).isdisjoint({groups[i] for i in te})
@@ -95,15 +89,15 @@ def test_grouped_split_three_is_group_disjoint_and_stratified():
     assert len({labels[i] for i in tr}) == 2
     assert len({labels[i] for i in cal}) == 2
     assert len({labels[i] for i in te}) == 2
-    assert _grouped_split_three(groups, labels=labels, seed=42) == (tr, cal, te)
+    assert grouped_split_three(groups, labels=labels, seed=42) == (tr, cal, te)
 
 
 def test_judge_eval_rq3_gates_on_grouped_mock_split():
     cfg = _offline_mock_config(None, 42)
     scenarios = generate_tier_b(300, seed=42)
-    prompts = _prompts_from_scenarios(scenarios)
-    groups = _prompt_groups_from_scenarios(scenarios)
-    res = _judge_eval(cfg, prompts, seed=42, groups=groups)
+    prompts = llm_prompts(scenarios)
+    groups = prompt_groups(scenarios)
+    res = judge_eval(cfg, prompts, seed=42, groups=groups)
     assert res is not None
     # H2 gate: post-scaling ECE < 0.05 on group-disjoint test (>= 8 groups)
     assert res["calibration"]["ece"] < 0.05
@@ -117,7 +111,7 @@ def test_judge_eval_rq3_gates_on_grouped_mock_split():
 def test_judge_eval_refuses_mock_gold_on_real_provider():
     cfg = dataclasses.replace(AegisConfig(), provider="local")
     with pytest.raises(RuntimeError, match="gold labels"):
-        _judge_eval(cfg, ["q1", "q2"])
+        judge_eval(cfg, ["q1", "q2"])
 
 
 def test_sweep_reports_across_seed_cis(tmp_path):

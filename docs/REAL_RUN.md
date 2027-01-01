@@ -10,7 +10,7 @@ local model.
 
 ## 1. Ingesting real traces
 
-`aegis/datasets.py` loads real conversation/agent logs into AEGIS `Scenario`s.
+`aegis/workload.py` loads real conversation/agent logs into AEGIS `Scenario`s.
 Supported line formats in a JSONL file:
 
 - OpenAI: `{"messages": [{"role": "user", "content": "..."}, ...]}`
@@ -19,7 +19,7 @@ Supported line formats in a JSONL file:
 Duplication and difficulty are **measured from the data**, never injected:
 
 ```python
-from aegis.datasets import load_trace_corpus, corpus_stats
+from aegis.workload import load_trace_corpus, corpus_stats
 scenarios = load_trace_corpus("your_traces.jsonl")
 print(corpus_stats(scenarios))   # -> natural_duplication_rate, n_unique_prompts, ...
 ```

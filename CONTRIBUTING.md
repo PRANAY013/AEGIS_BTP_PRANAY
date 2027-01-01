@@ -5,7 +5,7 @@
 python3 -m venv .venv && source .venv/bin/activate
 make install-dev          # core + tests + gateway
 # or: make install-all    # + fast/embed/cache/graph extras (real Node2Vec, ST embeddings, etc.)
-make test                 # 137 tests, ~5s, fully offline
+make test                 # 270 tests (269 passed, 1 skipped), ~5s, fully offline
 ```
 
 ## Principles (please keep these)
@@ -15,12 +15,12 @@ make test                 # 137 tests, ~5s, fully offline
 - **No over-engineering.** A change ships only if it moves a headline KPI or is needed for correctness/safety.
 
 ## Module boundaries
-Each module has one job and a typed interface (see `docs/ARCHITECTURE.md`). Keep files focused; the shared contract lives in `aegis/schema.py`, `config.py`, `normalize.py`, `policy.py` — change these deliberately (bump `SCHEMA_VERSION` on a breaking trace change).
+Each module has one job and a typed interface (see `docs/ARCHITECTURE.md`). Keep files focused; the shared contract lives in `aegis/schema.py`, `config.py`, `cache.py` (request keys), `policy.py` — change these deliberately (bump `SCHEMA_VERSION` on a breaking trace change).
 
 ## Extending
 - **Provider** (e.g. a new model backend): subclass in `aegis/providers.py`, wire it in `get_provider`. Local/OpenAI-compatible servers already work via `LocalLLMProvider`/`OpenAICompatibleProvider`.
-- **Embedder / ANN**: add to `aegis/embeddings.py` / `aegis/ann.py`, expose via the `get_*` factory with a fallback.
-- **Router / policy action**: `aegis/router.py` / `aegis/policy.py` + handle the action in `Gateway`.
+- **Embedder / ANN**: add to `aegis/embeddings.py`, expose via the `get_*` factory with a fallback.
+- **Router / policy action**: `aegis/policy.py` + handle the action in `Gateway`.
 
 ## Tests
 - Every module has a `tests/test_*.py`. Add tests with your change.

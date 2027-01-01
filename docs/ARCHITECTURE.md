@@ -6,78 +6,88 @@ AEGIS (Agent Efficiency, Graph-Intelligence & Scoring) is a **local-first, zero-
 
 ```mermaid
 flowchart TB
-    subgraph M0["M0 · Mock Agent + Workload"]
-        WL["workload.py<br/>generate_workload / generate_tier_b"]
-        AG["mock_agent.py<br/>MockAgent.run"]
+    subgraph M0["M0 · Workload + Mock Agent"]
+        WL["workload.py<br/>workloads · MockAgent · corpus loader"]
+        TA["tool_agent.py<br/>ToolLoopAgent + local tools"]
     end
     subgraph M2["M2 · AgentGate (runtime, hot path)"]
         GW["gateway.py · Gateway.chat"]
-        CA["cache.py<br/>ExactCache · SemanticCache · HeuristicVerifier"]
-        RT["router.py · HeuristicRouter"]
-        PO["policy.py · PolicyEngine (shadow)"]
+        CA["cache.py<br/>ExactCache · SemanticCache · keys · verifier"]
+        RT["policy.py · routers + PolicyEngine + tiers"]
+        EM["embeddings.py<br/>embedders + ANN index"]
     end
     PROV["providers.py<br/>Mock / Local / OpenAICompatible"]
     subgraph M1["M1 · Trace Store"]
         ST["store.py · TraceStore (SQLite)"]
         SC["schema.py · Span/Edge/Trace/Decision"]
     end
-    subgraph M3["M3 · TraceGraph Miner (offline)"]
+    subgraph M3["M3 · Miner + ATP + GER (offline)"]
         MI["miner.py<br/>mine_policies · compare_methods"]
+        PR["predictor.py<br/>ATP + offline fit/dataset"]
+        EX["experience.py<br/>GER lesson store"]
     end
     subgraph M4["M4 · Eval Suite"]
-        PA["eval_plane_a.py<br/>replay · safety · regression (free)"]
-        PB["eval_plane_b.py + judge.py<br/>quality · false-hit · DistilledJudge (paid-once)"]
-        KP["metrics.py · compute_kpis"]
+        EV["eval.py<br/>planes A + B"]
+        JU["judge.py<br/>DistilledJudge · gold · judge_eval"]
+        KP["metrics.py<br/>stats · compute_kpis · render_report"]
     end
-    M5["M5 · Dashboard<br/>dashboard/report.py"]
 
-    WL --> AG
-    AG -->|chat| GW
+    WL -->|chat| GW
+    TA -->|chat| GW
     GW --> CA
     GW --> RT
-    GW --> PO
+    GW --> EM
+    GW --> EX
     GW -->|miss / fail-open| PROV
     GW -->|Span + Decision| ST
     ST --- SC
     ST -->|traces| MI
-    MI -->|policies.json| PO
-    ST -->|recorded traces| PA
-    PB --> KP
-    PA --> KP
-    KP -->|kpis.json| M5
+    MI -->|policies.json| RT
+    ST -->|traces| PR
+    ST -->|traces| EX
+    ST -->|recorded traces| EV
+    EV --> KP
+    JU --> EV
+    KP -->|kpis.json + report.html| OUT["artifacts"]
 ```
 
-Solid arrows are the request hot path (agent → gateway → provider); traces flow store → miner → policies → gateway; eval reads the store and feeds KPIs → dashboard.
+Solid arrows are the request hot path (agent → gateway → provider); traces flow store → miner/predictor/experience → policies/ATP/GER → gateway; eval reads the store and feeds KPIs → HTML report. `cli.py` orchestrates the synthetic bench and `real_bench.py` runs the same pipeline on an external JSONL corpus.
 
-## Module reference
+## Module reference (18 modules + `__init__.py`)
 
-| Module | Files | Responsibility | Key public symbols |
+| Module | File | Responsibility | Key public symbols |
 |---|---|---|---|
-| **M0** Mock Agent & Workload | `aegis/mock_agent.py`, `aegis/workload.py`, `aegis/providers.py` | Deterministic ReAct-style agent + seeded planted-signal workloads; offline provider so the whole system runs free & reproducibly | `MockAgent.run`, `run_workload`, `generate_workload`, `generate_tier_b`, `adversarial_pairs`, `MockProvider`, `get_provider`, `LocalLLMProvider`, `OpenAICompatibleProvider` |
-| **M1** Trace Store | `aegis/store.py`, `aegis/schema.py` | Single-file SQLite store of spans/edges/decisions; canonical, schema-versioned data model shared by every module | `TraceStore` (`add_span`, `add_edge`, `add_decision`, `spans_for`, `edges_for`, `iter_llm_spans`, `all_trace_ids`, `counts`), `Span`, `Edge`, `Trace`, `Decision` |
-| **M2** AgentGate (gateway) | `aegis/gateway.py`, `aegis/cache.py`, `aegis/router.py`, `aegis/policy.py`, `aegis/normalize.py`, `aegis/embeddings.py` (ANN index included) | Always-on runtime: exact-first then verifier-gated semantic cache, cascade router (incl. `LargeOnlyRouter` baseline), shadow policy engine + deterministic agent trust tiers; fail-open; honest latency/savings | `Gateway.chat` → `ChatResult`, `build_app`, `ExactCache`, `SemanticCache`, `HeuristicVerifier`, `HeuristicRouter`/`JudgeGatedRouter`/`LargeOnlyRouter`/`get_router`, `PolicyEngine`, `summarize_policies`, `AgentTier`, `agent_tier_for_store`, `get_embedder`, `get_index` |
+| **M0** Workload + Mock Agent | `aegis/workload.py` | Deterministic ReAct-style agent + seeded planted-signal workloads and external JSONL corpus loader | `MockAgent.run`, `run_workload`, `generate_workload`, `generate_tier_b`, `adversarial_pairs`, `Scenario`, `llm_prompts`, `prompt_groups`, `llm_items`, `load_trace_corpus`, `corpus_stats`, `TIER_REAL` |
+| **M0** Tool Agent | `aegis/tool_agent.py` | Minimal tool-calling loop over `Gateway.chat` + deterministic dependency-free tool registry | `ToolLoopAgent`, `ToolAgentResult`, `ToolSpec`, `calculator`, `default_tools`, `execute_tool`, `tool_schemas` |
+| **M0** Providers | `aegis/providers.py` | Offline deterministic provider + optional local/OpenAI-compatible providers; canonical request text helpers | `MockProvider`, `LocalLLMProvider`, `OpenAICompatibleProvider`, `get_provider`, `ChatRequest`, `ChatResponse`, `content_to_text`, `prompt_text` |
+| **M1** Trace Store | `aegis/store.py`, `aegis/schema.py` | Single-file SQLite store of spans/edges/decisions; canonical schema-versioned data model shared by every module | `TraceStore`, `Span`, `Edge`, `Trace`, `Decision`, flags/actions/route constants |
+| **M1** Config | `aegis/config.py` | Validated configuration (`aegis.toml` + env overrides) | `AegisConfig`, `AegisConfig.load` |
+| **M2** AgentGate (gateway) | `aegis/gateway.py` | Always-on runtime: fail-open orchestration, exact/semantic cache policy, routing, ATP/GER hooks, trust tiers, OpenAI-compatible HTTP app, honest latency/savings | `Gateway.chat` → `ChatResult`, `build_app` |
+| **M2** Cache + keys | `aegis/cache.py` | Request normalization/canonical keys (`exact_key`, `request_fingerprint`, `semantic_text`), exact cache, verifier-gated semantic cache, minimal-pair `HeuristicVerifier` | `ExactCache`, `SemanticCache`, `HeuristicVerifier`, `exact_key`, `request_fingerprint`, `semantic_text`, `toolset_fingerprint` |
+| **M2** Policy + routing + tiers | `aegis/policy.py` | Mined-policy contract/engine, request routers (heuristic, judge-gated, conformal ATP, large-only baseline), deterministic Wilson-LCB agent trust tiers, summary helper | `Policy`, `PolicyEngine`, `load_policies`, `summarize_policies`, `HeuristicRouter`, `JudgeGatedRouter`, `ConformalATPRouter`, `LargeOnlyRouter`, `get_router`, `AgentTier`, `evaluate_agent_tier`, `agent_tier_for_store` |
+| **M2** Embeddings + ANN | `aegis/embeddings.py` | Pluggable local embedders (hashing default, optional sentence-transformers) + exact brute-force / optional HNSW ANN indexes | `get_embedder`, `HashingEmbedder`, `l2_normalize`, `ANNIndex`, `BruteForceIndex`, `HNSWIndex`, `get_index` |
 | **M3** TraceGraph Miner | `aegis/miner.py` | Offline: turn observed trajectory structure into runtime policies with **no LLM call**; interpretable arm + learned (Node2Vec/cluster) ablation for RQ1 | `mine_policies`, `run`, `compare_methods`, `build_graph`, `failure_report`, `node2vec_ablation` |
-| **M3** ATP + GER + trust tiers | `aegis/predictor.py` (ATP + offline fit/dataset), `aegis/experience.py` (GER + `build_experience_from_store`), `aegis/policy.py` (trust tiers) | Online prefix-graph ATP (WL/dyn/embedding features, temperature + split-conformal, fail-closed, leakage-audited); partitioned cross-trace GER with fail-closed ≤96-token lesson compiler (shadow-only unless `ger_enforce`); deterministic Wilson-LCB agent promotion/quarantine (probation = large-only, semantic cache disabled, small-origin exact hits quarantined, no GER; trusted = full privileges) | `TrajectoryPredictor`, `leakage_audit`, `ExperienceStore`, `LessonCompiler`, `agent_tier_for_store`, `fit_and_evaluate_atp`, `build_experience_from_store` |
-| **Shared primitives** | `aegis/stats.py`, `aegis/embeddings.py`, `aegis/providers.py`, `aegis/normalize.py` | Single home for cross-cutting utilities (no per-module re-implementation): Wilson/bootstrap/linear-model stats + group-disjoint splits + Jaccard + sigmoid/conformal/ECE/NLL/t-CRIT in `stats`; `l2_normalize` + ANN indexes in `embeddings`; `content_to_text`/`prompt_text` in `providers`; canonical cache keys/fingerprints in `normalize` | `wilson_interval`, `grouped_split_two/three/map`, `jaccard_similarity`, `sigmoid`, `conformal_quantile`, `conformal_prediction_set`, `expected_calibration_error`, `binary_nll`, `t_crit_95`, `l2_normalize`, `content_to_text`, `prompt_text`, `exact_key`, `request_fingerprint`, `semantic_text` |
-| **M4** Eval Suite | `aegis/eval_plane_a.py`, `aegis/eval_plane_b.py`, `aegis/judge.py` (judge + gold helpers + `judge_eval`), `aegis/stats.py`, `aegis/metrics.py` | Plane A (free replay: cost/latency/safety/regression) + Plane B (paid-once: quality, false-hit, distilled judge vs gold); tiered KPI assembly with bootstrap CIs | `replay_decision_layer`, `safety_invariants`, `harness_regression`, `quality_eval`, `false_hit_eval`, `DistilledJudge`, `judge_eval`, `load_gold`, `gold_label`, `three_way_eval`, `compute_kpis`, `bootstrap_ci`/`paired_bootstrap`/`cohen_kappa`/`holm_bonferroni` |
-| **M5** Dashboard | `dashboard/report.py` | Self-contained, dependency-free HTML report; CIs on every rate, corpus tier labelled, limitations shown not hidden | `render_report(bundle, out_path)` |
-
-Orchestration lives in `aegis/cli.py` (`build_parser`, `cmd_bench`, …), which wires M0→M5 end-to-end. Four small modules are kept only as backwards-compatible re-export shims after consolidation: `aegis/gold.py` (gold helpers live in `judge.py`), `aegis/reputation.py` (trust tiers live in `policy.py`), `aegis/ann.py` (ANN indexes live in `embeddings.py`), and `aegis/m3_fit.py` (ATP fit lives in `predictor.py`, GER build in `experience.py`).
+| **M3** ATP | `aegis/predictor.py` | Online prefix-graph ATP (WL/dyn/embedding features, temperature + split-conformal, fail-closed, leakage-audited) + offline dataset/fit pipeline | `TrajectoryPredictor`, `TrajectoryPrediction`, `PrefixFeaturizer`, `leakage_audit`, `build_atp_dataset`, `fit_and_evaluate_atp` |
+| **M3** GER | `aegis/experience.py` | Partitioned cross-trace GER with fail-closed ≤96-token lesson compiler and trace ingestion / store builder | `ExperienceStore`, `LessonCompiler`, `build_experience_from_store` |
+| **M4** Eval planes | `aegis/eval.py` | Plane A (free deterministic replay: cost/latency/safety/regression) + Plane B (bounded paid-once: quality, false-hit, pluggable `TaskOracle`) | `replay_decision_layer`, `safety_invariants`, `harness_regression`, `quality_eval`, `false_hit_eval`, `TaskOracle`, `MockOracle`, `ExactMatchOracle` |
+| **M4** Judge | `aegis/judge.py` | Distilled local logistic judge + temperature scaling + calibration, conformal helpers, three-way agreement, gold label helpers, offline `judge_eval` distillation pipeline | `DistilledJudge`, `three_way_eval`, `conformal_eval`, `load_gold`, `gold_label`, `judge_eval` |
+| **M4/M5** Metrics + stats + report | `aegis/metrics.py` | Single statistics home (Wilson/bootstrap/paired/bootstrap clusters, Cohen's kappa, Holm-Bonferroni, grouped splits, Jaccard, sigmoid/conformal/ECE/NLL/t-CRIT), tiered KPI assembly, self-contained HTML dashboard | `compute_kpis`, `render_report`, `wilson_interval`, `bootstrap_ci`, `paired_bootstrap`, `cluster_bootstrap_ci`, `cohen_kappa`, `holm_bonferroni`, `grouped_split_two/three/map`, `jaccard_similarity`, `sigmoid`, `conformal_quantile`, `conformal_prediction_set`, `expected_calibration_error`, `binary_nll`, `t_crit_95` |
+| **CLI + real-trace runner** | `aegis/cli.py`, `aegis/real_bench.py` | `cli` wires M0→M5 end-to-end (`bench`, `mock`, `mine`, `report`, `gateway`, `sweep`, `test`); `real_bench` runs the same pipeline on an external JSONL corpus with a pluggable provider/oracle | `build_parser`, `cmd_bench`, `run_corpus_bench`, `main` |
 
 ## Canonical data model (`aegis/schema.py`)
 
-`SCHEMA_VERSION = 1`, recorded per `Trace` so older traces are detectable on replay.
+`SCHEMA_VERSION = 2` (additive WAL migration), recorded per `Trace` so older traces are detectable on replay.
 
 | Type | Fields |
 |---|---|
 | **Span** (one agent step: LLM/tool/plan) | `span_id`, `trace_id`, `kind` (`llm`/`tool`/`plan`), `parent_id`, `model`, `tool_name`, `request_fingerprint`, `exact_key`, `embedding: list[float]`, `request_params: dict`, `input`, `output`, `tokens_in`, `tokens_out`, `cost`, `latency_ms`, `ts`, `flags: list[str]`. Method `node_label()` → typed identity (`tool:search`, `llm:mock-large`, `plan:step`) used as the miner's graph-node key. |
 | **Edge** (trajectory transition) | `trace_id`, `from_span`, `to_span`, `transition_type` (default `"next"`). |
 | **Trace** (a full run) | `trace_id`, `session_id`, `agent_id`, `schema_version`, `started_at`, `ended_at`, `outcome` (`ok`/`fail`), `total_cost`, `total_latency_ms`, `task`, `meta: dict` — `meta` holds **held-out** ground-truth labels (never read by M3/M4; used only to score the pipeline). |
-| **Decision** (AEGIS's per-LLM-request metadata) | `span_id`, `trace_id`, `cache_result` (`exact_hit`/`semantic_hit`/`miss`), `similarity`, `verifier_pass: Optional[bool]`, `route_chosen` (`small`/`large`), `policy_applied`, `shadow` (default `True`), `fail_open` (default `False`). |
+| **Decision** (AEGIS's per-LLM-request metadata) | `span_id`, `trace_id`, `cache_result` (`exact_hit`/`semantic_hit`/`miss`), `similarity`, `verifier_pass: Optional[bool]`, `route_chosen` (`small`/`large`), `policy_applied`, `shadow` (default `True`), `fail_open` (default `False`), plus ATP/GER/tier/latency fields. |
 
 Reliability flags (`FLAG_LOOP`, `FLAG_HALLUCINATED_TOOL`, `FLAG_SCHEMA_VIOLATION`, `FLAG_NO_TERMINATE`, `FLAG_LOW_QUALITY`) and policy actions (`cache-eligible`, `downroute`, `prune-recommend`, `risk-flag`) are string constants defined here.
 
-### Cache keys (`aegis/normalize.py`)
+### Cache keys (`aegis/cache.py`)
 
 The cache key is the **full normalized request** (system prompt + all messages + tool defs + decoding params `temperature`/`top_p`/`max_tokens`/`stop`/`response_format`/`seed`), never just the last user message.
 
@@ -98,7 +108,7 @@ All three hash a `sort_keys` canonical JSON view with SHA-256 (fingerprint/exact
 | **Shadow policies** | Mined policies are always *recorded* (`Decision.policy_applied`) but only change behavior when `policy_enforce=True`; each `Policy` also has an `enabled` kill-switch. | DESIGN §7 M3, §9.3 |
 | **Deterministic replay** | `MockProvider` is pure-deterministic; the store orders spans by insertion (`rowid`), and harness regression uses a *normalized* trajectory Levenshtein diff (not byte equality) so provider non-reproducibility is tolerated while structural drift is caught. | DESIGN §9.3, §11.8 |
 | **Hashing embedder default** | Char-3-gram hashing into a fixed-dim L2-normalized vector: no model download, no network, reproducible, zero runtime cost. `st` (sentence-transformers) is opt-in for real paraphrase value. | DESIGN §7 M2, §14 |
-| **SQLite + NetworkX** | Zero-config single-file store; NetworkX/node2vec used only in the *optional* learned mining arm, which falls back to a numpy structural embedding when absent. | DESIGN §7 M1/M3 |
+| **SQLite + optional NetworkX** | Zero-config single-file store; NetworkX/node2vec used only in the *optional* learned mining arm, which falls back to a numpy structural embedding when absent. | DESIGN §7 M1/M3 |
 | **numpy-only core** | ANN (brute-force cosine), k-means/silhouette/ARI, the distilled judge, and all statistics are numpy — no scipy/sklearn — keeping the core dependency-light and offline. | DESIGN §11.4, §14 |
 | **Honest latency & savings** | A hit bills 0 tokens/cost and reports *measured* embedding+lookup overhead as latency; `cost_saved` sums the original cost of each hit's stored entry (money actually avoided). Misses pay overhead *on top of* generation, so a `break_even_hit_rate` is reported. | DESIGN §11.8 |
 | **Held-out labels & tiered KPIs** | Ground truth lives in `Trace.meta`, read only by the scorer. Headline KPIs come from Tier-B (emergent Zipf duplication); Tier-A (planted) is a mechanism check, never a headline. | DESIGN §11.1, §12 |
@@ -109,6 +119,6 @@ All three hash a `sort_keys` canonical JSON view with SHA-256 (fingerprint/exact
 |---|---|---|
 | **Provider** | Implement the `LLMProvider` protocol (`complete(ChatRequest) -> ChatResponse`) or subclass `OpenAICompatibleProvider` in `aegis/providers.py`; add a branch to `get_provider(config)` keyed on `config.provider`. | `get_provider` |
 | **Embedder** | Implement the `Embedder` protocol (`dim`, `embed`, `embed_batch`) in `aegis/embeddings.py`; extend `get_embedder(config)` on `config.embedder`. | `get_embedder` |
-| **ANN backend** | Implement the `ANNIndex` protocol (`add`, `query`, `__len__`) in `aegis/embeddings.py`; extend `get_index(config, dim)` on `config.ann`. (`aegis/ann.py` is a re-export shim.) | `get_index` |
-| **Router** | Implement `route(request) -> (route, confidence)` in `aegis/router.py` (or wrap a base like `JudgeGatedRouter`); extend `get_router(config)` on `config.router`. | `get_router` |
+| **ANN backend** | Implement the `ANNIndex` protocol (`add`, `query`, `__len__`) in `aegis/embeddings.py`; extend `get_index(config, dim)` on `config.ann`. | `get_index` |
+| **Router** | Implement `route(request) -> (route, confidence)` in `aegis/policy.py` (or wrap a base like `JudgeGatedRouter`); extend `get_router(config)` on `config.router`. | `get_router` |
 | **Policy action** | Add an `ACTION_*` constant in `aegis/schema.py`, emit matching `Policy` objects from `aegis/miner.py::mine_policies`, and handle the aggregated flag in `PolicyEngine.decide` + the gateway's enforce branch (`_chat_impl`). | `mine_policies` → `PolicyEngine` → `Gateway` |

@@ -10,8 +10,8 @@ is treated as a real-world result.
 | Spec milestone | Status | Proof |
 |---|---|---|
 | **M1 · Gate-0 Correctness & Hygiene** | **Done** | `f092a75`, `998fa62`, `c0edc62`; 188 passed / 1 skipped offline (`pytest -o addopts=""`); `scripts/live_check.py` 6/6 on Groq before free-tier throttling; labelled oracle path + `--strict` fail-loud |
-| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (227 passed / 1 skipped); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
-| **M3 · ATP + GER Closed Loop** | **Core done (2026-12-30)** | Schema v2 + WAL additive migration (`SCHEMA_VERSION = 2`); `aegis/predictor.py` (WL/dyn/embedding prefix featurizer, multi-head logistic ATP, temperature + split-conformal, leakage audit); `aegis/experience.py` (partitioned cross-trace contrastive GER, fail-closed ≤96-token `LessonCompiler`; enforce-mode cache identity on enriched keys while span fingerprints stay pre-enrichment); `aegis/reputation.py` (deterministic Wilson-LCB agent promotion/quarantine; probation blocks exact small-origin hits, semantic cache, GER admission and down-routing). 300-trace Tier-B mock: leakage audit ok, ATP p95 ≈0.08 ms, gateway cognitive p95 ≈0.45–0.5 ms (budget 15 ms; tail is wall-clock/load-sensitive). Caveats: mock ECE_test 0.069 (CLI 0.05 gate not met, exits non-zero), conformal coverage 0.883 vs 0.90 nominal, GER admitted 25 traces / 4 distinct lessons (7 per-ingest upsert returns; other 275 traces hit the 25/agent cap). Mechanism check only — no real-model ATP/GER evidence until Steps 5–6. |
+| **M2 · Dual Serving & Calibrated Scoring** | **Core done (2026-12-30)** | `DualProvider` + `[pricing]` + `cognitive_budget_ms` + measured `Decision.cognitive_latency_ms` + `/health` + `/v1/models` implemented and tested (269 passed / 1 skipped as of 2026-12-31); p95 control-plane `0.113 ms` on CPU mock run; live Groq dual smoke passed. Remaining from the original M2 row: Stage-2 NLI verifier (explicitly unnecessary — Step 2 gate passed on Stage-1 alone at p95 `0.010 ms`) and MacBook/CUDA profiling (no such hardware run recorded). |
+| **M3 · ATP + GER Closed Loop** | **Core done (2026-12-30)** | Schema v2 + WAL additive migration (`SCHEMA_VERSION = 2`); `aegis/predictor.py` (WL/dyn/embedding prefix featurizer, multi-head logistic ATP, temperature + split-conformal, leakage audit); `aegis/experience.py` (partitioned cross-trace contrastive GER, fail-closed ≤96-token `LessonCompiler`; enforce-mode cache identity on enriched keys while span fingerprints stay pre-enrichment); `aegis/policy.py` trust tiers (deterministic Wilson-LCB agent promotion/quarantine; probation blocks exact small-origin hits, semantic cache, GER admission and down-routing). 300-trace Tier-B mock: leakage audit ok, ATP p95 ≈0.08 ms, gateway cognitive p95 ≈0.45–0.5 ms (budget 15 ms; tail is wall-clock/load-sensitive). Caveats: mock ECE_test 0.069 (CLI 0.05 gate not met, exits non-zero), conformal coverage 0.883 vs 0.90 nominal, GER admitted 25 traces / 4 distinct lessons (7 per-ingest upsert returns; other 275 traces hit the 25/agent cap). Mechanism check only — no real-model ATP/GER evidence until Steps 5–6. |
 | **M4 · Real-Benchmark Ablations & Paper** | **Smoke only** | BFCL v3 `simple` subset n=2, direct vs AEGIS, both 2/2; AEGIS repeat run 2 exact hits / 0 upstream calls. No ≥250-case test split, no ≥10-seed sweep on real benchmarks, no B0–B5 arms, no updated paper results. |
 
 So the honest step is: **Gate-0 complete; live plumbing proven; v2 research pillars and
@@ -20,7 +20,7 @@ working scaffolding for M4, not M4 itself.
 
 ## 2. What actually works (measured)
 
-- **Offline correctness suite:** **255 passed, 1 skipped** (hermetic env fixture in
+- **Offline correctness suite:** **269 passed, 1 skipped** (hermetic env fixture in
   `tests/conftest.py`), including M3 ATP/GER/reputation regressions.
 - **Offline synthetic benchmark:** `AEGIS_PROVIDER=mock ... aegis bench --n 300 --seed 42`
   reproduces the v1 shape: 93.41% cost saved, 0.9333 cache hit-rate, 0.2767 downroute
@@ -59,11 +59,15 @@ working scaffolding for M4, not M4 itself.
    retries `--strict` fails loud by design rather than masking a failed run.
 4. **Streaming still unsupported.** `build_app` rejects `stream=True` with 400 (fine
    while no harness needs SSE). `GET /health` and `/v1/models` now exist (see M2/M3).
-5. **Performance caveats.** Semantic cache has no eviction and brute-force ANN is
-   O(N) per lookup/O(N²) build; fine for the 300-trace workload and measured within
-   the 15 ms budget, but a scaling risk beyond ~thousands of entries. Wall-clock
-   budget-overrun counts are load-sensitive (the e2e test asserts ≤5% tail, not
-   exact zero).
+5. **Performance hardening (resolved 2026-12-31).** Semantic cache now enforces
+   `cache_max_entries` with LRU eviction + index compaction, skips/deletes expired
+   entries, and keeps a per-isolation-scope index so lookups stay bounded to the
+   request's scope; `BruteForceIndex.add` uses a geometrically grown buffer
+   (amortized O(dim) instead of O(N²)); embeddings are computed lazily after exact
+   hits and reused by the ATP featurizer; GER memoizes lesson embeddings/matrix;
+   gateway latency percentiles use a bounded 4096-sample ring buffer. Wall-clock
+   budget-overrun assertions now use a generous deterministic budget, with the
+   zero-budget escalation path still tested directly in `tests/test_gateway.py`.
 
 **Resolved historical issues (kept for audit trail)**
 
@@ -82,7 +86,7 @@ working scaffolding for M4, not M4 itself.
 
 - AEGIS already *is* the observation layer: `TraceStore` (SQLite spans/edges/decisions),
   `GET /stats`, Prometheus `GET /metrics`, structured gateway logs, and the HTML
-  dashboard (`dashboard/report.py`). `docs/REPORT.md` already positions Langfuse/
+  dashboard (`aegis/metrics.py::render_report`). `docs/REPORT.md` already positions Langfuse/
   Helicone as related work in the telemetry row, not as a missing AEGIS feature.
 - Langfuse adds a server, database, API key, and SDK dependency on the hot path. That
   fights the governing principles: **local-first, zero-runtime-LLM, value-per-complexity**
@@ -136,7 +140,7 @@ overhead budget cannot be attributed honestly.
   fingerprints, closing the word-order hole: adversarial false-hit `0.0` (was
   `0.3333`), safe formatting hits still pass, verifier p95 `0.010 ms`.
   `DistilledJudge` gained scalar temperature scaling + split conformal prediction
-  sets; `_judge_eval` uses a 40/20/40 group-disjoint train/cal/test split and fits
+  sets; `judge_eval` uses a 40/20/40 group-disjoint train/cal/test split and fits
   T on `cal`. Group-disjoint test ECE `0.0012` (raw `0.1940`), 8 test groups /
   398 rows, conformal coverage `1.0` at alpha `0.1`. This is still a mock
   mechanism check (lexical `::DEGRADED` signal), not real-model RQ3 evidence.
@@ -151,7 +155,7 @@ overhead budget cannot be attributed honestly.
   persisted `Decision`. Plane-A replay now uses each span's measured
   `cognitive_latency_ms` (no fixed overhead constant; median/timed-embed
   fallback only for legacy spans without decisions). Evidence: suite
-  **227 passed / 1 skipped**; 300-request Tier-B gateway run p95 overhead
+  **227 passed / 1 skipped** at that checkpoint (now **269 passed / 1 skipped**); 300-request Tier-B gateway run p95 overhead
   `0.113 ms` (mean `0.084 ms`, 0 budget overruns); offline bench headline
   unchanged (93.4146% mock mechanism savings, false-hit `0.0`, judge ECE
   `0.0012`); live checks: qwen `live_check.py` 6/6, mixed-family dual smoke
@@ -165,14 +169,14 @@ overhead budget cannot be attributed honestly.
 - **2026-12-30 — M3 (Step 4) core complete, after audit/repair.** The first M3
   draft landed broken (11 failing tests, wrong fingerprint semantics, GER that
   could only contrast within a single trace). Repaired contract-by-contract:
-  dict/`ChatRequest` fingerprints unified in `aegis/normalize.py` (missing
+  dict/`ChatRequest` fingerprints unified in `aegis/cache.py` (missing
   params take `ChatRequest` defaults); predictor `load()` reconstructs the
   saved embedder dimension (shape can never drift); untrained/uncalibrated
   predictors fail closed (zero probs, `("large",)` set, no fabricated timings);
   GER divergence is now cross-trace (motif → continuations across completed
   traces, Wilson-LCB gap); duplicated sigmoid/conformal/Wilson primitives
-  consolidated into `judge.py`/`stats.py`. Added deterministic agent
-  promotion/quarantine (`reputation.py`): security flag or clean-success
+  consolidated into `metrics.py` (then re-homed alongside the judge). Added deterministic agent
+  promotion/quarantine (`aegis/policy.py`): security flag or clean-success
   < 0.5 (≥5 traces) → probation (large-only, exact-only cache, no down-route,
   no GER, GER admission blocked); ≥8 clean traces with Wilson LCB ≥ 0.65 →
   trusted. Evidence: suite **246 passed / 1 skipped**; 300-trace Tier-B mock
@@ -218,9 +222,9 @@ overhead budget cannot be attributed honestly.
   (9) de-flaked the wall-clock `budget_exceeded_count == 0` assertion to a ≤5%
   tail consistent with the p95 gate; (10) refreshed stale STATUS_AUDIT §2/§3 and
   README test-file count. Added `tests/test_reputation.py` plus gateway/compiler
-  regressions. Evidence: suite **255 passed / 1 skipped**; bench deterministic
-  KPIs bit-identical to golden (93.4146% / 0.9333 / false-hit 0.0 / judge ECE
-  0.0012).
+  regressions. Evidence: suite **255 passed / 1 skipped** at that checkpoint (now **269 passed /
+  1 skipped**); bench deterministic KPIs bit-identical to golden (93.4146% / 0.9333 /
+  false-hit 0.0 / judge ECE 0.0012).
 - **2026-12-31 — Consolidation pass (Micro-Builder plan, Steps 1–11 + 13).**
   Folded thin wrappers/duplicates into single homes: `datasets` owns scenario
   prompt extraction/groups; `router` owns `LargeOnlyRouter`; `stats` owns
@@ -235,3 +239,44 @@ overhead budget cannot be attributed honestly.
   `http_app` extraction (Step 12) skipped — no behavioural gain. Evidence:
   suite **255 passed / 1 skipped**; bench deterministic KPIs bit-identical to
   golden (93.4146% / 0.9333 / false-hit 0.0 / judge ECE 0.0012).
+- **2026-12-31 — Aggressive architecture consolidation (31 → 19 files).**
+  Deleted all compatibility shims (`gold.py`, `reputation.py`, `ann.py`,
+  `m3_fit.py`) and the stale `dashboard/` shim package, leaving **18 modules +
+  `__init__.py`** with a single home per concept: `cache` owns request keys +
+  caches + verifier; `metrics` owns all statistics + KPIs + HTML report;
+  `policy` owns routing + policy engine + trust tiers; `tool_agent` owns local
+  tools + tool loop; `workload` owns workloads + mock agent + real-corpus
+  loader/prompt helpers; `eval` owns planes A and B; `judge` owns gold helpers
+  + judge eval; `embeddings` owns embedders + ANN; `predictor`/`experience`
+  own ATP + GER. Tests updated to canonical import paths; duplicate/stale
+  imports and unreferenced CLI imports removed. Evidence: suite **255 passed /
+  1 skipped** at that checkpoint (now **269 passed / 1 skipped**); bench
+  deterministic KPIs bit-identical to golden (93.4146% / 0.9333 / false-hit 0.0 /
+  judge ECE 0.0012); module map and README layout updated. `real_bench.py` remains
+  separate (it is a second CLI-level pipeline over external JSONL) and `report`
+  stays in `metrics.py` so all KPI rendering shares one statistics home; the
+  architect's alternate split (`report.py` separate, `real_bench` folded into
+  `cli.py`) was documented but not adopted, keeping the same 19-file count.
+- **2026-12-31 — Post-consolidation hardening + regression pass.** Fixed and
+  regression-tested all remaining audit findings: (1) GER-enforced semantic-cache
+  scope now hashes the enriched lesson block, so changing lessons cannot serve a
+  stale answer; (2) persisted GER artifacts are recompiled from allowlisted fields
+  on load (tampered `compiled_text` ignored) and the token cap applies to the first
+  lesson line; (3) lesson IDs stay aligned with compiled text after dedup/rejection
+  (`compile_lesson_pairs`); (4) `load_policies` accepts JSON arrays/objects and
+  rejects malformed input cleanly; (5) semantic cache enforces `max_entries` (LRU +
+  compaction), deletes expired entries instead of letting them shadow fresh ones,
+  and bounds lookup to per-scope indexes; (6) explicit per-request
+  `cache_mode="off"` is never upgraded by an enforced policy; (7) HTTP body cap
+  counts all serialized request fields (`tools`, etc.); (8) embeddings are lazy and
+  reused across exact hits and ATP; GER lesson embeddings/matrix are memoized;
+  (9) `BruteForceIndex` grows geometrically; trace store adds the
+  `(agent_id, ended_at)` index; gateway latency ring buffer is capped at 4096;
+  (10) test-only CLI aliases (`_grouped_split*`, `_judge_eval`, `_prompts_*`, `_t_crit_95`)
+  and duplicate `_v`/`_wilson_ci`/`_nll`/`_SECURITY_FLAGS` wrappers removed;
+  (11) wall-clock tests use generous budgets/smoke bounds while zero-budget
+  escalation semantics remain deterministically tested. Evidence: suite
+  **269 passed / 1 skipped**; bench deterministic KPIs bit-identical to golden
+  (93.4146% / 0.9333 / false-hit 0.0 / judge ECE 0.00117725). Docs/counts refreshed
+  across README/CHANGELOG/CONTRIBUTING/DESIGN/docs. Remaining honest caveats:
+  wall-clock latency figures are host/load-dependent; M4 real-model ablations remain.

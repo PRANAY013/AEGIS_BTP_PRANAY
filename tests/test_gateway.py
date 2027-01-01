@@ -281,7 +281,8 @@ def test_determinism_same_input_same_text(tmp_path):
 
 # --------------------------------------------------------------- M2 measured overhead
 def test_miss_records_measured_cognitive_latency(tmp_path):
-    gw, store = _gateway(tmp_path)
+    # Generous budget so the assertion tests recording semantics, not wall clock.
+    gw, store = _gateway(tmp_path, cognitive_budget_ms=10000.0)
     res = _chat(gw, "measure me please", cache_mode="exact")
     assert res.cognitive_latency_ms > 0.0
     assert res.budget_exceeded is False

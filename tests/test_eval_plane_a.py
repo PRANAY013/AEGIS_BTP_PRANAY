@@ -1,10 +1,10 @@
-"""Unit tests for aegis.eval_plane_a — free, deterministic replay + safety."""
+"""Unit tests for aegis.eval — free, deterministic replay + safety."""
 from __future__ import annotations
 
 import os
 
 from aegis.config import AegisConfig
-from aegis.eval_plane_a import harness_regression, replay_decision_layer, safety_invariants
+from aegis.eval import harness_regression, replay_decision_layer, safety_invariants
 from aegis.schema import (
     FLAG_LOOP,
     KIND_LLM,

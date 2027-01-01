@@ -14,7 +14,7 @@ from typing import Optional
 
 import pytest
 
-from aegis.normalize import request_fingerprint
+from aegis.cache import request_fingerprint
 from aegis.providers import ChatResponse, canonical_answer
 from aegis.schema import KIND_LLM, Span, new_id
 

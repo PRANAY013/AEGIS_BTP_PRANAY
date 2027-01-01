@@ -9,32 +9,34 @@ unless it moves a §12 headline metric or is required for correctness/safety."
 
 ## Done / complete
 
-All six v1 modules are built, wired, and tested — 227 tests pass (1 skipped), all
-offline and deterministic; hardened through five independent adversarial-review passes.
+All six v1 modules are built, wired, and tested — **269 tests pass, 1 skipped**
+(270 collected), all offline and deterministic; hardened through repeated adversarial
+review passes plus the M2/M3 v2 pillars and the 2026-12-31 consolidation to 19 files
+in `aegis/` (18 modules + `__init__.py`).
 Gate-0 correctness/hygiene from the v2 spec is complete, and live Groq + simple tool
 agent + BFCL v3 smoke paths are working; see [STATUS_AUDIT.md](STATUS_AUDIT.md) for
-what is still missing (M2/M3/M4 v2 pillars) and [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md)
-for the new live paths.
+what is still missing (M4 real-model ablations) and [AGENT_AND_BFCL.md](AGENT_AND_BFCL.md)
+for the live paths.
 
 | Area | Status |
 |---|---|
-| **M0 Mock agent + workload** | Deterministic seeded ReAct agent; Tier-A planted generator, Tier-B emergent-Zipf generator, Tier-C adversarial minimal pairs (`workload.py`, `mock_agent.py`) |
+| **M0 Mock agent + workload** | Deterministic seeded ReAct agent; Tier-A planted generator, Tier-B emergent-Zipf generator, Tier-C adversarial minimal pairs (`workload.py`) |
 | **M1 Trace store** | SQLite spans/edges/decisions, schema-versioned, held-out `meta` labels (`store.py`, `schema.py`) |
-| **M2 AgentGate** | Exact + verifier-gated semantic cache, cascade router, shadow policy engine, fail-open (`gateway.py`, `cache.py`, `router.py`, `policy.py`) |
+| **M2 AgentGate** | Exact + verifier-gated semantic cache, cascade router, shadow policy engine, fail-open (`gateway.py`, `cache.py`, `policy.py`) |
 | **M3 TraceGraph miner** | Interpretable subpath/fingerprint mining → policies; Node2Vec+clustering ablation; RQ1 head-to-head (`miner.py`) |
-| **M4 Eval suite** | Plane A (free: cost/latency/safety/regression) + Plane B (bounded: quality, false-hit, distilled judge vs gold + calibration) (`eval_plane_a.py`, `eval_plane_b.py`, `judge.py`) |
-| **M5 Dashboard** | Self-contained HTML report with CIs and tier labels (`dashboard/report.py`, `metrics.py`) |
+| **M4 Eval suite** | Plane A (free: cost/latency/safety/regression) + Plane B (bounded: quality, false-hit, distilled judge vs gold + calibration) (`eval.py`, `judge.py`, `metrics.py`) |
+| **M5 Dashboard** | Self-contained HTML report with CIs and tier labels (`metrics.py::render_report`) |
 | **Dual-tier bench** | `aegis bench` runs Tier-A mechanism + Tier-B headline in one shot |
-| **Statistical protocol** | Bootstrap CIs, paired bootstrap, Cohen's κ, Holm-Bonferroni — pure numpy (`stats.py`) |
+| **Statistical protocol** | Bootstrap CIs, paired bootstrap, Cohen's κ, Holm-Bonferroni — pure numpy (`metrics.py`) |
 | **Local-LLM provider** | `providers.LocalLLMProvider` — zero-cost Ollama/LM Studio/llama.cpp/vLLM path, unit-tested against a fake server (no network) |
-| **Gold-label plumbing** | `gold.py`; three-way judge eval (student/teacher/gold) + ECE/Brier |
+| **Gold-label plumbing** | `judge.py`; three-way judge eval (student/teacher/gold) + ECE/Brier |
 | **Honest false-hit** | Adversarial worst-case measured honestly (0.0 on the 40-pair mock set post-H3 ordered-sequence verifier; non-circularity guarded by test) |
 | **Honest latency** | End-to-end p50/p95 + break-even hit-rate, embedding overhead never excluded (measured per-span since M2; generation latency still mock-modelled offline) |
 | **CLI `sweep`** | Multi-seed (≥10), corpus varied per seed, across-seed t-based 95% CI (`cli.py`) |
 | **Gateway hardening** | HTTP input validation (400/413), `/admin/policies` bearer auth (401), Prometheus `/metrics` + JSON `/stats`, structured logging, `fail_open_rate` alerting |
 | **Config robustness** | env overlay (`AEGIS_*`), per-field type coercion, clear errors on malformed TOML/JSON |
 | **Packaging** | renderer shipped inside `aegis/` (non-editable `pip install .` verified in CI) |
-| **Real-trace path** | `aegis/datasets.py` loader (OpenAI/ShareGPT JSONL) + `aegis/real_bench.py` + `scripts/real_run.sh` — turnkey real-model/real-trace run (see [REAL_RUN.md](REAL_RUN.md)); sample gives a realistic ~10% saving at 12% natural duplication |
+| **Real-trace path** | `aegis/workload.py` loader (OpenAI/ShareGPT JSONL) + `aegis/real_bench.py` + `scripts/real_run.sh` — turnkey real-model/real-trace run (see [REAL_RUN.md](REAL_RUN.md)); sample gives a realistic ~10% saving at 12% natural duplication |
 
 ---
 
@@ -71,7 +73,7 @@ threatens local-first / zero-runtime-cost / no-overengineering.
 
 2. **Multi-seed sweep + pre-registration commit.**
    *Adds:* turns single-seed point estimates into the ≥10-seed CIs the protocol
-   already supports (`stats.py` is seed-parametric); commits the pre-registration
+   already supports (`metrics.py` is seed-parametric); commits the pre-registration
    hash (DESIGN.md §11.4). Pure rigor, no new code paths.
    *Effort:* low (a loop over seeds + aggregation; machinery exists).
    *Principle risk:* none.

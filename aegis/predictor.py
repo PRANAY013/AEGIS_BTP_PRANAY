@@ -26,7 +26,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -41,7 +41,7 @@ from .schema import (
     KIND_TOOL,
     OUTCOME_FAIL,
 )
-from .stats import (
+from .metrics import (
     binary_nll,
     conformal_prediction_set,
     conformal_quantile,
@@ -178,15 +178,23 @@ class PrefixFeaturizer:
         return acc / weight_sum if weight_sum > 0 else acc
 
     def build(self, prefix_spans: list, request_text: str,
-              tools: Optional[list[dict]] = None) -> np.ndarray:
+              tools: Optional[list[dict]] = None,
+              request_embedding: Optional[np.ndarray] = None) -> np.ndarray:
         prefix_spans = list(prefix_spans or [])
         # Defense-in-depth: strip any injected GER coaching block so enriched
         # and pre-enrichment prompts compile to identical features.
-        request_text = _ENRICHMENT_BLOCK_RE.sub("", request_text or "").rstrip()
+        raw = request_text or ""
+        request_text = _ENRICHMENT_BLOCK_RE.sub("", raw).rstrip()
         labels = [s.node_label() for s in prefix_spans]
         wl = self._wl_counts(labels)
         dyn = self._dyn_features(prefix_spans, tools or [])
-        req_v = np.asarray(self.embedder.embed(request_text or ""), dtype=float).reshape(-1)
+        if request_embedding is not None and request_text == raw:
+            # Reuse the gateway's embedding when featurization sees the exact
+            # same text (no GER block strip / trailing-space change).
+            req_v = np.asarray(request_embedding, dtype=float).reshape(-1)
+        else:
+            req_v = np.asarray(self.embedder.embed(request_text or ""),
+                               dtype=float).reshape(-1)
         if req_v.shape[0] != self.dim:
             req_v = np.pad(req_v[:self.dim], (0, max(0, self.dim - req_v.shape[0])))
         pref_v = self._prefix_embedding(prefix_spans)
@@ -216,10 +224,6 @@ class TrajectoryPredictor:
     @property
     def calibrated(self) -> bool:
         return bool(self._trained and "small" in self.q_hat)
-
-    @staticmethod
-    def _nll(logits: np.ndarray, y: np.ndarray, temperature: float) -> float:
-        return binary_nll(logits, y, temperature)
 
     def fit(self, features: np.ndarray, labels: np.ndarray) -> "TrajectoryPredictor":
         """Deterministic full-batch momentum GD; labels (n, 4), NaN = missing."""
@@ -266,7 +270,7 @@ class TrajectoryPredictor:
                 continue
             z_h = z[mask, h]
             y = Y[mask, h]
-            vals = [self._nll(z_h, y, t) for t in grid]
+            vals = [binary_nll(z_h, y, t) for t in grid]
             self.temperature[h] = float(grid[int(np.argmin(vals))])
             p = _sigmoid(z_h / self.temperature[h])
             # nonconformity of the TRUE label under a binary score
@@ -285,8 +289,10 @@ class TrajectoryPredictor:
         return _sigmoid(z / self.temperature)
 
     def predict(self, prefix_spans: list, request_text: str,
-                tools: Optional[list[dict]] = None) -> TrajectoryPrediction:
-        x = self.featurizer.build(prefix_spans, request_text, tools)
+                tools: Optional[list[dict]] = None,
+                request_embedding: Optional[np.ndarray] = None) -> TrajectoryPrediction:
+        x = self.featurizer.build(prefix_spans, request_text, tools,
+                                  request_embedding=request_embedding)
         p = self.predict_proba(x[None, :])[0]
         p_fail, p_red, p_small, p_coach = (float(v) for v in p)
         if self.calibrated:

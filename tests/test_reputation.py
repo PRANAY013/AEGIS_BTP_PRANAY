@@ -8,10 +8,10 @@ from aegis.config import AegisConfig
 from aegis.embeddings import HashingEmbedder
 from aegis.experience import ContrastiveLesson, ExperienceStore
 from aegis.gateway import Gateway
-from aegis.m3_fit import build_experience_from_store
-from aegis.normalize import toolset_fingerprint
+from aegis.experience import build_experience_from_store
+from aegis.cache import toolset_fingerprint
 from aegis.providers import ChatResponse
-from aegis.reputation import (
+from aegis.policy import (
     PROBATION,
     STANDARD,
     TRUSTED,

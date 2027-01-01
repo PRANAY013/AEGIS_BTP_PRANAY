@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from conftest import FakeGateway
 
-from aegis.mock_agent import MockAgent, run_workload
+from aegis.workload import MockAgent, run_workload
 from aegis.schema import (
     FLAG_LOOP,
     FLAG_NO_TERMINATE,

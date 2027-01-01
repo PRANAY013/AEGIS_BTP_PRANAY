@@ -18,28 +18,33 @@ import os
 import sys
 
 from .config import AegisConfig
-from .datasets import llm_prompts as _prompts_from_scenarios
-from .datasets import prompt_groups as _prompt_groups_from_scenarios
-from .embeddings import get_embedder
-from .eval_plane_a import harness_regression, replay_decision_layer, safety_invariants
-from .eval_plane_b import false_hit_eval, quality_eval
+from .eval import (
+    false_hit_eval,
+    harness_regression,
+    quality_eval,
+    replay_decision_layer,
+    safety_invariants,
+)
 from .gateway import Gateway
-from .judge import judge_eval
-from .metrics import compute_kpis
+from .judge import judge_eval, load_gold
+from .metrics import (
+    compute_kpis,
+    headline_value,
+    render_report,
+    t_crit_95,
+)
 from . import miner
-from .mock_agent import MockAgent, run_workload
-from .policy import PolicyEngine, load_policies, summarize_policies
-from .providers import ChatRequest, get_provider
-from .report import render_report
-from .router import LargeOnlyRouter
-from .stats import grouped_split_three, grouped_split_two, t_crit_95 as _t_crit_95
+from .policy import LargeOnlyRouter, PolicyEngine, load_policies, summarize_policies
 from .store import TraceStore
-from .workload import adversarial_pairs, generate_tier_b, generate_workload
-
-# Backwards-compatible private aliases (grouped-split logic lives in stats.py).
-_grouped_split = grouped_split_two
-_grouped_split_three = grouped_split_three
-_judge_eval = judge_eval
+from .workload import (
+    MockAgent,
+    adversarial_pairs,
+    generate_tier_b,
+    generate_workload,
+    llm_prompts,
+    prompt_groups,
+    run_workload,
+)
 
 
 # ------------------------------------------------------------------ bench
@@ -80,7 +85,7 @@ def _run_corpus(cfg, scenarios, out, label, false_hit, judge):
     # eval
     plane_a = replay_decision_layer(base_store, cfg_l)
     safety = safety_invariants(treat_store)
-    quality = quality_eval(_prompts_from_scenarios(scenarios), cfg_l)
+    quality = quality_eval(llm_prompts(scenarios), cfg_l)
 
     gw_metrics = dict(gw_treat.metrics())
     if judge is not None:
@@ -119,8 +124,6 @@ def _offline_mock_config(config_path: str | None, seed: int) -> AegisConfig:
 
 
 def cmd_bench(args) -> int:
-    from .judge import load_gold
-
     cfg = _offline_mock_config(args.config, args.seed)
     os.makedirs(args.out, exist_ok=True)
 
@@ -132,9 +135,9 @@ def cmd_bench(args) -> int:
     print("[2/5] shared eval: false-hit (adversarial) + distilled judge (vs gold)")
     false_hit = false_hit_eval(adversarial_pairs(40, seed=args.seed), cfg)
     gold_map = load_gold(getattr(args, "gold", None))
-    judge = _judge_eval(
-        cfg, _prompts_from_scenarios(tier_b), seed=args.seed,
-        gold_map=gold_map, groups=_prompt_groups_from_scenarios(tier_b),
+    judge = judge_eval(
+        cfg, llm_prompts(tier_b), seed=args.seed,
+        gold_map=gold_map, groups=prompt_groups(tier_b),
     )
 
     # Tier-A gets NO shared judge/false-hit (they are corpus-independent and
@@ -168,18 +171,14 @@ def cmd_bench(args) -> int:
         json.dump(bundle, fh, indent=2, default=str)
     report_path = render_report(bundle, os.path.join(args.out, "report.html"))
 
-    def _v(h, k):
-        x = h.get(k)
-        return x.get("value") if isinstance(x, dict) else x
-
     hb = frag_b["kpis"].get("headline", {})
     ha = frag_a["kpis"].get("headline", {})
     print("\n=== AEGIS bench summary ===")
     print(f"  Tier-B HEADLINE (emergent dup={bundle['corpus']['tier_b']['measured_exact_dup_rate']}):")
-    print(f"    cost saved %   : {_v(hb,'cost_saved_pct')}   cache hit-rate: {_v(hb,'cache_hit_rate')}")
-    print(f"    downroute qual Δ: {_v(hb,'downroute_quality_delta')}   safety: {frag_b['safety'].get('pass_rate')}   regressions: {frag_b['regression'].get('n_regressed')}/{frag_b['regression'].get('n_compared')}")
-    print(f"  Tier-A mechanism : cost saved % {_v(ha,'cost_saved_pct')} (planted dup {bundle['corpus']['tier_a']['measured_exact_dup_rate']})")
-    print(f"  false-hit rate   : {_v(hb,'false_hit_rate')}")
+    print(f"    cost saved %   : {headline_value(hb,'cost_saved_pct')}   cache hit-rate: {headline_value(hb,'cache_hit_rate')}")
+    print(f"    downroute qual Δ: {headline_value(hb,'downroute_quality_delta')}   safety: {frag_b['safety'].get('pass_rate')}   regressions: {frag_b['regression'].get('n_regressed')}/{frag_b['regression'].get('n_compared')}")
+    print(f"  Tier-A mechanism : cost saved % {headline_value(ha,'cost_saved_pct')} (planted dup {bundle['corpus']['tier_a']['measured_exact_dup_rate']})")
+    print(f"  false-hit rate   : {headline_value(hb,'false_hit_rate')}")
     if judge is not None:
         dg = frag_b["kpis"].get("diagnostic", {})
         print(f"  judge student-vs-gold κ (DIAGNOSTIC): {dg.get('judge_student_vs_gold')}  (student-vs-teacher κ: {dg.get('student_vs_teacher_kappa')})")
@@ -229,7 +228,7 @@ def cmd_sweep(args) -> int:
         mean = float(a.mean()) if k else 0.0
         sd = float(a.std(ddof=1)) if k > 1 else 0.0
         if k > 1 and sd > 0.0:
-            half = _t_crit_95(k - 1) * sd / math.sqrt(k)
+            half = t_crit_95(k - 1) * sd / math.sqrt(k)
             lo, hi = mean - half, mean + half
         else:
             lo = hi = mean

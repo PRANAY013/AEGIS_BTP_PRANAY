@@ -5,6 +5,7 @@ import numpy as np
 
 from aegis.config import AegisConfig
 from aegis.embeddings import get_embedder
+from aegis.metrics import binary_nll
 from aegis.judge import (
     DistilledJudge,
     conformal_eval,
@@ -83,11 +84,11 @@ def test_temperature_scaling_reduces_calibration_nll():
     x = np.asarray(judge.embedder.embed_batch(cal_texts), dtype=float)
     z = x @ judge.w + judge.b
     y = np.asarray(cal_labels, dtype=float)
-    nll_before = judge._nll(z, y, 1.0)
+    nll_before = binary_nll(z, y, 1.0)
     T = judge.fit_temperature(cal_texts, cal_labels)
     assert T > 0.0
     assert judge.temperature == T
-    assert judge._nll(z, y, T) <= nll_before + 1e-9
+    assert binary_nll(z, y, T) <= nll_before + 1e-9
     # Degenerate one-class calibration keeps T=1 (no spurious scaling).
     judge.fit_temperature(cal_texts, [1] * len(cal_texts))
     assert judge.temperature == 1.0

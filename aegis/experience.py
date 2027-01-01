@@ -43,9 +43,10 @@ from typing import Optional
 import numpy as np
 
 from .embeddings import HashingEmbedder, get_embedder
-from .normalize import toolset_fingerprint
+from .cache import toolset_fingerprint
+from .policy import SECURITY_FLAGS
 from .schema import OUTCOME_FAIL, OUTCOME_OK, SCHEMA_VERSION
-from .stats import jaccard_similarity, wilson_interval
+from .metrics import jaccard_similarity, wilson_interval
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _LABEL_RE = re.compile(r"^(?:tool|llm|plan):[A-Za-z0-9_.:-]{1,64}$")
@@ -58,7 +59,6 @@ _SECRET_RE = re.compile(
     r"|xox[baprs]-\S+"                        # Slack tokens
     r"|[0-9a-f]{32,})"                        # long hex blobs (keys/hashes)
 )
-_SECURITY_FLAGS = frozenset({"hallucinated_tool", "injection", "secret_exposure"})
 MAX_LESSON_TOKENS = 96
 
 
@@ -140,24 +140,36 @@ class LessonCompiler:
         tokens = text.split()
         if len(tokens) > self.max_tokens:
             text = " ".join(tokens[:self.max_tokens])
-        # Final allowlist guard: no raw user/tool text can survive compilation.
-        for tok in text.split()[1:]:
+        if not self.validate(text):
+            return header
+        return text
+
+    def validate(self, text: str) -> bool:
+        """True iff ``text`` is a canonical, allowlist-only lesson block."""
+        header = "[AEGIS_EXPERIENCE]"
+        if not isinstance(text, str) or not text.startswith(header):
+            return False
+        tokens = text.split()
+        if not tokens or tokens[0] != header or len(tokens) > self.max_tokens:
+            return False
+        # Final allowlist guard: no raw user/tool text can survive validation.
+        for tok in tokens[1:]:
             key, _, val = tok.partition("=")
             if key == "motif":
                 if not all(self._safe(x) for x in val.split(">")):
-                    return header
+                    return False
             elif key in ("a+", "a-"):
                 if not self._safe(val):
-                    return header
+                    return False
             elif key == "sup":
                 if not re.match(r"^\d+/\d+:\d+/\d+$", val):
-                    return header
+                    return False
             elif key == "lcb":
                 if not re.match(r"^-?\d+\.\d{2}$", val):
-                    return header
+                    return False
             else:
-                return header
-        return text
+                return False
+        return True
 
 
 class ExperienceStore:
@@ -182,6 +194,8 @@ class ExperienceStore:
         self._stats: dict[tuple, dict[tuple, dict[str, dict]]] = {}
         self._ingested_sessions: dict[tuple[str, str], int] = {}
         self._ingested_users: dict[tuple[str, str], int] = {}
+        self._matrix: Optional[np.ndarray] = None
+        self._matrix_stamp: Optional[tuple] = None
         self.snapshot_sha256: str = hashlib.sha256(b"[]").hexdigest()
 
     @staticmethod
@@ -230,7 +244,7 @@ class ExperienceStore:
         if tier == "probation":
             return False, "agent_probation"
         flags = {f for s in spans for f in (s.flags or [])}
-        if flags & _SECURITY_FLAGS or any("inject" in f.lower() for f in flags):
+        if flags & SECURITY_FLAGS or any("inject" in f.lower() for f in flags):
             return False, "security_flag"
         meta = getattr(trace, "meta", None) or {}
         if (previously_enriched or meta.get("previously_enriched")
@@ -251,6 +265,8 @@ class ExperienceStore:
         return (successes + a0) / (n + a0 + b0)
 
     def _upsert_lesson(self, lesson: ContrastiveLesson) -> None:
+        self._matrix = None
+        self._matrix_stamp = None
         for i, existing in enumerate(self._lessons):
             if existing.lesson_id == lesson.lesson_id:
                 self._lessons[i] = lesson
@@ -374,8 +390,23 @@ class ExperienceStore:
     def _lesson_embedding(self, lesson: ContrastiveLesson) -> np.ndarray:
         if lesson.embedding and len(lesson.embedding) == self.dim:
             return np.asarray(lesson.embedding, dtype=float)
-        return np.asarray(self.embedder.embed(" ".join(lesson.motif)),
-                          dtype=float).reshape(-1)
+        v = np.asarray(self.embedder.embed(" ".join(lesson.motif)),
+                       dtype=float).reshape(-1)
+        if v.shape[0] == self.dim:
+            # Cache on the lesson so repeated queries never re-embed it.
+            lesson.embedding = [float(x) for x in v]
+        return v
+
+    def _embedding_matrix(self) -> np.ndarray:
+        stamp = tuple((l.lesson_id, id(l)) for l in self._lessons)
+        if self._matrix is not None and self._matrix_stamp == stamp:
+            return self._matrix
+        if not self._lessons:
+            self._matrix = np.zeros((0, self.dim), dtype=float)
+        else:
+            self._matrix = np.vstack([self._lesson_embedding(l) for l in self._lessons])
+        self._matrix_stamp = stamp
+        return self._matrix
 
     def query(self, prefix_spans: list, request_text: str, *,
               namespace: str = "default", toolset_fingerprint: str = "",
@@ -409,9 +440,11 @@ class ExperienceStore:
             q = np.asarray(self.embedder.embed(query_text), dtype=float).reshape(-1)
             if q.shape[0] != self.dim:
                 return []
-            mat = np.vstack([self._lesson_embedding(l) for l in eligible])
-            if mat.shape[1] != self.dim:
+            full = self._embedding_matrix()
+            if full.shape[1] != self.dim:
                 return []
+            pos = {id(l): i for i, l in enumerate(self._lessons)}
+            mat = full[[pos[id(l)] for l in eligible]]
             cos = mat @ q
             raw_idx = np.argsort(-cos)[:self.top_k_raw]
             scored: list[tuple[float, ContrastiveLesson]] = []
@@ -469,11 +502,13 @@ class ExperienceStore:
                 lcb=float(d["lcb"]), source_task_id=d["source_task_id"],
                 completed_at=float(d["completed_at"]),
                 embedding=list(d.get("embedding", [])),
-                compiled_text=d.get("compiled_text", ""),
+                compiled_text="",
                 source_task_ids=tuple(d.get("source_task_ids", ())),
             )
-            if not l.compiled_text:
-                l.compiled_text = obj.compiler.compile(l)
+            # Never trust persisted compiled_text: recompile from the
+            # allowlisted lesson fields so tampered artifacts cannot bypass
+            # the compiler allowlist or token cap.
+            l.compiled_text = obj.compiler.compile(l)
             obj._lessons.append(l)
         obj.snapshot_sha256 = payload.get("snapshot_sha256", "")
         return obj
@@ -482,19 +517,28 @@ class ExperienceStore:
     def lessons(self) -> list[ContrastiveLesson]:
         return list(self._lessons)
 
-    def compile_lessons(self, lessons: list[ContrastiveLesson]) -> list[str]:
+    def compile_lesson_pairs(self, lessons: list[ContrastiveLesson]
+                             ) -> list[tuple[str, str]]:
+        """Return aligned ``(lesson_id, compiled_text)`` pairs (deduped by text)."""
         seen: set[str] = set()
-        out: list[str] = []
+        out: list[tuple[str, str]] = []
         for l in lessons:
-            text = l.compiled_text or self.compiler.compile(l)
             # A bare header means the compiler rejected this lesson (unsafe
             # symbol): never emit it as if it were coaching content.
+            if l.compiled_text == "[AEGIS_EXPERIENCE]":
+                continue
+            text = l.compiled_text
+            if not text or not self.compiler.validate(text):
+                text = self.compiler.compile(l)
             if text == "[AEGIS_EXPERIENCE]":
                 continue
             if text not in seen:
                 seen.add(text)
-                out.append(text)
+                out.append((l.lesson_id, text))
         return out
+
+    def compile_lessons(self, lessons: list[ContrastiveLesson]) -> list[str]:
+        return [text for _lid, text in self.compile_lesson_pairs(lessons)]
 
 
 def build_experience_from_store(store, *, config=None, namespace: str = "default") -> dict:

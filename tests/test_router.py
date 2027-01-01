@@ -5,7 +5,7 @@ import pytest
 
 from aegis.config import AegisConfig
 from aegis.providers import ChatRequest
-from aegis.router import HeuristicRouter, JudgeGatedRouter, get_router
+from aegis.policy import HeuristicRouter, JudgeGatedRouter, get_router
 from aegis.schema import ROUTE_LARGE, ROUTE_SMALL
 
 

@@ -33,7 +33,7 @@ LLM agents pay, per step, in three currencies: **money** (tokens), **latency** (
 - **A zero-runtime-LLM, local-first gateway.** Exact-match cache, verifier-gated semantic cache, heuristic + judge-gated cascade router, shadow-mode policy engine, fail-open — all local CPU.
 - **A split, honest eval loop.** Plane A (free, deterministic: cost/latency/safety/regression by replaying the decision layer over recorded traces) + Plane B (bounded quality via a distilled CPU judge evaluated against gold with calibration).
 - **A three-tier corpus discipline** that never pools mechanism (planted), headline (emergent-structure synthetic), and adversarial data, with every headline number carrying a 95% CI.
-- **A reproducible artifact:** ~3.9k LOC across 22 modules, 137 tests, one seeded command, numpy-only core.
+- **A reproducible artifact:** ~8.6k LOC across 19 files (18 modules + `__init__.py`), 270 tests (269 passed, 1 skipped), one seeded command, numpy-only core.
 
 **Positioning vs the author's Adobe work.** AEGIS is deliberately distinct from the author's Adobe/MHSC internship (an **LLM-driven, online** harness optimizer). AEGIS is **deterministic + local + graph-analytics with a zero-LLM eval loop**, and asks a different, falsifiable question (RQ1). Schema, harness, and methodology are re-derived from public sources; no Adobe IP is used.
 
@@ -70,7 +70,7 @@ Every capability in AEGIS except the graph→policy core exists somewhere. The h
 
 ### 4.1 Modules and data flow
 
-Six modules with clean, independently-testable boundaries (M0–M5).
+Nineteen focused files (18 modules + `__init__.py`) mapped to six milestones (M0–M5), each with clean, independently-testable boundaries.
 
 ```mermaid
 flowchart TD
@@ -124,14 +124,14 @@ The cache/replay key is the **full normalized request** (system + all messages +
 
 **Tech stack.** Python 3.11+; the core is **numpy-only** and runs fully offline. Optional extras are behind install flags and unit-tested against fakes: `.[serve]` (FastAPI HTTP gateway), `.[cache]` (Redis exact-cache store), `.[fast]` (hnswlib ANN), `.[embed]` (sentence-transformers), `.[graph]` (networkx/node2vec for the learned M3 ablation). Everything degrades gracefully — Redis falls back to memory, ANN falls back to brute force, Node2Vec falls back to a numpy n-gram embedding.
 
-**Scale.** ~3,868 LOC across 22 modules in `aegis/` (5,336 LOC including `dashboard/` and `tests/`); 137 tests.
+**Scale.** ~8,627 LOC across 19 files (18 modules + `__init__.py`) in `aegis/` (13,212 LOC including `tests/`); 270 tests (269 passed, 1 skipped).
 
 **Key mechanisms.**
 
 - **Exact cache** (`cache.ExactCache`) — TTL + LRU map on the full-request hash. Always correct: it can only return the answer to a byte-identical request.
 - **Semantic cache + verifier** (`cache.SemanticCache`, `cache.HeuristicVerifier`) — an ANN top-1 above `similarity_threshold=0.83` is served *only if* the minimal-pair verifier also passes. The verifier rejects a hit when the two prompts differ in **numbers** (multiset), **negation** count, or **content tokens** (which subsumes entity/tense/antonym swaps). The known residual is **word-order** pairs with the same token set — deliberately left in the adversarial set so the false-hit KPI is a real worst case, not 0.0 by construction.
 - **Cascade router** (`router.HeuristicRouter`, `router.JudgeGatedRouter`) — a zero-LLM hardness score from prompt length + reasoning cue words routes "easy" requests to the small model; the judge-gated variant escalates low-confidence small routes to the large model ("pay rather than risk a regression").
-- **Deterministic replay** (`eval_plane_a.replay_decision_layer`) — replays the decision layer over recorded traces: 0 cost per hit, recorded cost per miss, +5 ms embedding/ANN overhead on every request. Harness-regression uses a *normalized* Levenshtein trajectory diff (not byte-equality, since provider outputs are not byte-reproducible).
+- **Deterministic replay** (`eval.replay_decision_layer`) — replays the decision layer over recorded traces: 0 cost per hit, recorded cost per miss, +5 ms embedding/ANN overhead on every request. Harness-regression uses a *normalized* Levenshtein trajectory diff (not byte-equality, since provider outputs are not byte-reproducible).
 - **Distilled judge** (`judge.DistilledJudge`) — numpy logistic regression over local embeddings, deterministic (zero-init GD), reporting student-vs-gold / teacher-vs-gold / student-vs-teacher κ plus ECE/Brier calibration.
 - **Local-LLM provider** (`providers.LocalLLMProvider`) — treats any OpenAI-shaped local server (Ollama / LM Studio / llama.cpp / vLLM) as a first-class, **zero-cost** provider; the offline default is a deterministic `MockProvider` with a stable hidden difficulty function.
 
@@ -281,7 +281,7 @@ python -m aegis.cli mock  --n 200 --db run.sqlite   # generate + run a workload 
 python -m aegis.cli mine  --db run.sqlite           # mine policies + print the failure report
 python -m aegis.cli report --kpis artifacts/kpis.json --out artifacts/report.html
 python -m aegis.cli gateway --port 8080             # OpenAI-compatible gateway (needs .[serve])
-python -m pytest -q                                 # 137 tests
+python -m pytest -q                                 # 270 tests (269 passed, 1 skipped)
 ```
 
 **Optional real-provider / real-embedding paths** (mechanism present, unit-tested against fakes):

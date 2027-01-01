@@ -3,10 +3,54 @@
 All notable changes to AEGIS are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [Unreleased]
+
+### Added
+- **M3 ATP + GER + trust tiers (v2 pillars):** causal prefix `TrajectoryPredictor`
+  with WL/dynamics/embedding features, temperature scaling + split-conformal sets
+  (fail closed when untrained/uncalibrated), leakage audit, and offline `atp-fit`;
+  partitioned cross-trace `ExperienceStore` with admission quotas, temporal/task
+  isolation, fail-closed ≤96-token allowlist `LessonCompiler`, shadow-by-default
+  (opt-in enforce) coaching; deterministic Wilson-LCB agent promotion/quarantine
+  with probation revocation of small-origin cache hits, semantic cache, GER, and
+  down-routing.
+- **Schema v2** additive WAL migration and Decision fields for ATP/GER/tier/latency.
+- **HTTP hardening:** `/health`, `/v1/models`, validated `/admin/policies` bearer
+  auth, Prometheus `/metrics` + JSON `/stats`, request caps covering all serialized
+  fields, structured fail-open logging.
+- **Tests:** `tests/test_reputation.py` plus gateway/HTTP/compiler/experience/cache
+  regressions; suite is **270 tests (269 passed, 1 skipped)** fully offline.
+
+### Changed
+- **Architecture consolidation 31 → 19 files (18 modules + `__init__.py`):** removed
+  all compatibility shims and the stale `dashboard/` package; merged
+  normalize→cache, stats/report→metrics, eval planes→eval, router→policy,
+  tools→tool_agent, mock_agent/datasets→workload, gold→judge, reputation→policy,
+  ann→embeddings, m3_fit→predictor/experience. Tests and docs use canonical imports.
+- Bench deterministic headline is unchanged (93.4146% cost saved, 0.9333 hit rate,
+  0.0 false hit, judge ECE ~0.001177); only wall-clock/timing fields vary.
+
+### Fixed
+- Semantic-cache scope now includes the GER-enriched lesson block, so changing the
+  lesson set cannot serve a stale answer.
+- GER artifacts are recompiled from allowlisted fields on load (ignoring tampered
+  `compiled_text`); the lesson token cap applies to the first line too; lesson IDs
+  stay aligned with compiled texts through dedup/filtering.
+- `load_policies` handles JSON arrays and rejects malformed payloads cleanly.
+- Semantic cache enforces capacity (LRU + compaction), deletes expired entries, and
+  bounds lookup to the per-scope index.
+- Explicit per-request `cache_mode="off"` is not upgraded by an enforced policy.
+- Embedding work is lazy and reused (no embedding before exact-hit/off path; ATP
+  miss embeds once), lesson embeddings/matrix are memoized, trace store adds the
+  `(agent_id, ended_at)` index, and gateway latency samples are bounded.
+- Removed test-only CLI aliases and duplicate helpers; de-flaked wall-clock tests
+  while preserving deterministic zero-budget semantics.
+
 ## [0.1.0] — 2026-07-31
 
 Initial complete release. Local-first agent-efficiency platform; runs fully
-offline on the deterministic MockProvider. 22 modules, ~4,000 LOC, 137 tests.
+offline on the deterministic MockProvider. (Historical: 22 modules, ~4,000 LOC,
+137 tests at release; current tree is 19 files / 270 tests — see Unreleased.)
 
 ### Added
 - **M0 Mock Agent + Workload** — deterministic ReAct agent; Tier-A planted
@@ -19,7 +63,7 @@ offline on the deterministic MockProvider. 22 modules, ~4,000 LOC, 137 tests.
   Node2Vec/cluster ablation (real when the `graph` extra is installed).
 - **M4 Eval Suite** — Plane A (free deterministic cost/latency/safety/regression,
   incl. break-even hit-rate) + Plane B (bounded quality) + distilled judge vs
-  gold (`aegis/gold.py`), with numpy stats (bootstrap CIs, Cohen's κ, Holm–Bonferroni).
+  gold (`aegis/judge.py`; formerly `aegis/gold.py`), with numpy stats (bootstrap CIs, Cohen's κ, Holm–Bonferroni).
 - **M5 Dashboard** — self-contained HTML report with CIs and tier labels.
 - **Providers** — `MockProvider` (offline default), `LocalLLMProvider`
   (Ollama/LM Studio/llama.cpp/vLLM, zero-cost), `OpenAICompatibleProvider`.
@@ -28,7 +72,7 @@ offline on the deterministic MockProvider. 22 modules, ~4,000 LOC, 137 tests.
 - **Docs** — DESIGN, README, ARCHITECTURE, API, EVALUATION, RESULTS, ROADMAP,
   REPORT (+ LaTeX `docs/thesis.tex`); Makefile, Dockerfile, docker-compose, CI, LICENSE (MIT).
 
-- **Real-trace path** — `aegis/datasets.py` (OpenAI/ShareGPT JSONL loader), `aegis/real_bench.py`,
+- **Real-trace path** — `aegis/workload.py` (OpenAI/ShareGPT JSONL loader; formerly `aegis/datasets.py`), `aegis/real_bench.py`,
   and `scripts/real_run.sh`: point AEGIS at real traces + a real local model (Ollama) for
   external-validity numbers. Offline sample gives a realistic ~10% saving at 12% natural duplication.
 
@@ -47,7 +91,7 @@ rigour, production) were run; every must-fix was implemented and re-audited (GO)
   disclosure (mock lexical-separability, not RQ3); latency labelled **modelled**;
   false-hit gains a Wilson CI; Holm–Bonferroni actually applied (pseudo-p floored);
   pre-registration hash embedded; Tier-B relabelled **emergent-structure synthetic**.
-- **Packaging:** renderer moved into `aegis/report.py`; non-editable `pip install .`
+- **Packaging:** renderer moved into `aegis/metrics.py` (formerly `aegis/report.py`); non-editable `pip install .`
   verified in CI.
 
 ### Notes

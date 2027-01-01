@@ -11,7 +11,7 @@ embedder) change.
 It is deliberately self-contained: it composes only the public AEGIS APIs
 (Gateway, MockAgent/run_workload, miner, replay_decision_layer,
 safety_invariants, quality_eval, false_hit_eval, compute_kpis, render_report)
-and the real-trace loader in :mod:`aegis.datasets`. It does not import any
+and the real-trace loader in :mod:`aegis.workload`. It does not import any
 private helper from the CLI, so it can run any scenario list through the
 pipeline.
 
@@ -32,22 +32,32 @@ import os
 import sys
 
 from .config import AegisConfig
-from .datasets import TIER_REAL, corpus_stats, llm_items, load_trace_corpus
-from .eval_plane_a import (
+from .eval import (
+    ExactMatchOracle,
     harness_regression,
+    quality_eval,
     replay_decision_layer,
     safety_invariants,
 )
-from .eval_plane_b import ExactMatchOracle, quality_eval
 from .gateway import Gateway
-from .metrics import compute_kpis
+from .metrics import compute_kpis, headline_value, render_report
 from . import miner
-from .mock_agent import MockAgent, run_workload
-from .policy import PolicyEngine, load_policies, summarize_policies
+from .policy import (
+    LargeOnlyRouter,
+    PolicyEngine,
+    load_policies,
+    summarize_policies,
+)
 from .providers import ChatRequest, ProviderError, get_provider
-from .report import render_report
-from .router import LargeOnlyRouter
 from .store import TraceStore
+from .workload import (
+    TIER_REAL,
+    MockAgent,
+    corpus_stats,
+    llm_items,
+    load_trace_corpus,
+    run_workload,
+)
 
 
 def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
@@ -64,7 +74,7 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
     and returns the bundle. Works offline on the MockProvider and, when the
     config selects ``provider="local"`` + ``embedder="st"``, against a real
     local model with real embeddings — a real provider MUST supply an explicit
-    :class:`~aegis.eval_plane_b.TaskOracle` (quality grading never silently
+    :class:`~aegis.eval.TaskOracle` (quality grading never silently
     falls back to mock markers).
     """
     # Fail BEFORE spending any real-model calls: a real provider must have an
@@ -173,11 +183,6 @@ def run_corpus_bench(scenarios, config, out_dir: str, label: str = "real",
     return bundle
 
 
-def _v(headline: dict, key: str):
-    x = headline.get(key)
-    return x.get("value") if isinstance(x, dict) else x
-
-
 def _preflight_provider(config) -> None:
     """Fail loudly if the configured real provider/model is unreachable."""
     provider = get_provider(config)
@@ -274,10 +279,10 @@ def main(argv=None) -> int:
           f"unique: {corpus['n_unique_prompts']}")
     print(f"    natural dup rate: {round(corpus['measured_natural_duplication_rate'], 4)} "
           f"(MEASURED, not injected)")
-    print(f"  cost saved %      : {_v(headline, 'cost_saved_pct')}")
-    print(f"  cache hit-rate    : {_v(headline, 'cache_hit_rate')}  "
+    print(f"  cost saved %      : {headline_value(headline, 'cost_saved_pct')}")
+    print(f"  cache hit-rate    : {headline_value(headline, 'cache_hit_rate')}  "
           f"(exact {corpus['measured_exact_hit_rate']} / semantic {corpus['measured_semantic_hit_rate']})")
-    print(f"  downroute qual Δ  : {_v(headline, 'downroute_quality_delta')}")
+    print(f"  downroute qual Δ  : {headline_value(headline, 'downroute_quality_delta')}")
     print(f"  safety pass-rate  : {bundle['safety'].get('pass_rate')}  "
           f"regressions: {bundle['regression'].get('n_regressed')}/{bundle['regression'].get('n_compared')}")
     print(f"  report            : {bundle['report_path']}")

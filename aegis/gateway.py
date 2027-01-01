@@ -22,16 +22,24 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .cache import ExactCache, HeuristicVerifier, SemanticCache
-from .embeddings import get_embedder, get_index
-from .normalize import (
-    cache_scope, exact_key, request_fingerprint, semantic_text, toolset_fingerprint,
+from .cache import (
+    ExactCache,
+    HeuristicVerifier,
+    SemanticCache,
+    cache_scope,
+    exact_key,
+    request_fingerprint,
+    semantic_text,
+    toolset_fingerprint,
 )
+from .embeddings import get_embedder, get_index
 from .policy import (
     PROBATION, STANDARD, AgentTier, PolicyEngine,
     agent_tier_for_store, evaluate_agent_tier,
@@ -45,7 +53,7 @@ from .providers import (
     content_to_text,
     get_provider,
 )
-from .router import get_router
+from .policy import get_router
 from .schema import (
     CACHE_EXACT_HIT,
     CACHE_MISS,
@@ -65,6 +73,8 @@ logger = logging.getLogger("aegis.gateway")
 FAIL_OPEN_WARN_THRESHOLD = 0.25
 # Default cap on total message-content chars per HTTP request (DoS guard).
 DEFAULT_MAX_REQUEST_CHARS = 1_000_000
+# Bounded ring buffer of cognitive-latency samples used for gateway p50/p95.
+MAX_COGNITIVE_SAMPLES = 4096
 
 
 @dataclass
@@ -124,15 +134,25 @@ def _enriched_call(req, messages, lesson_ids, texts, namespace, agent_id):
         else:
             line = f"[AEGIS_EXPERIENCE] id={lid} {txt}"
         n_tok = len(line.split())
-        if lines and used_tokens + n_tok > MAX_LESSON_TOKENS:
-            break
+        if used_tokens + n_tok > MAX_LESSON_TOKENS:
+            if lines:
+                break
+            # Never emit an oversized first line: truncate to the budget.
+            line = " ".join(line.split()[:MAX_LESSON_TOKENS])
+            n_tok = len(line.split())
         lines.append(line)
         used_tokens += n_tok
     call_messages = list(messages) + [{"role": "system", "content": "\n".join(lines)}]
     enriched_req = dataclasses.replace(req, messages=call_messages)
+    scope = cache_scope(enriched_req, namespace=namespace, agent_id=agent_id)
+    # cache_scope() intentionally excludes message text; when GER enriches the
+    # prompt, include the exact lesson block in the semantic scope so changed
+    # lesson sets can never serve another set's cached answer.
+    block_hash = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    scope = hashlib.sha256(f"{scope}|{block_hash}".encode("utf-8")).hexdigest()
     return (call_messages,
             exact_key(enriched_req, namespace=namespace, agent_id=agent_id),
-            cache_scope(enriched_req, namespace=namespace, agent_id=agent_id))
+            scope)
 
 
 def _provider_error(exc: BaseException) -> ProviderError:
@@ -187,6 +207,7 @@ class Gateway:
             threshold=getattr(config, "similarity_threshold", 0.83),
             verifier=self.verifier,
             ttl_s=getattr(config, "cache_ttl_s", 3600.0),
+            max_entries=getattr(config, "cache_max_entries", 10000),
         )
         self._metrics = {
             "requests": 0,
@@ -202,7 +223,7 @@ class Gateway:
             "agent_standard_requests": 0,
             "agent_trusted_requests": 0,
         }
-        self._cognitive_samples: list[float] = []
+        self._cognitive_samples: deque[float] = deque(maxlen=MAX_COGNITIVE_SAMPLES)
 
     # ------------------------------------------------------------------ chat
     def chat(self, messages: list[dict], *, trace_id: str, session_id: str,
@@ -277,16 +298,24 @@ class Gateway:
             seed=seed, reasoning_effort=reasoning_effort,
         )
 
-        # 1) keys + embedding, timing each stage so hit latency is honest.
+        # 1) keys, timing each stage so hit latency is honest. The embedding is
+        # computed lazily (after an exact hit has been ruled out) and reused by
+        # the semantic cache, ATP featurizer, and cache population.
         t_stage = time.perf_counter()
         ekey = exact_key(req, namespace=namespace, agent_id=agent_id)
         scope = cache_scope(req, namespace=namespace, agent_id=agent_id)
         fp = request_fingerprint(req)
         stext = semantic_text(req)
         stages["norm_ms"] = (time.perf_counter() - t_stage) * 1000.0
-        t_stage = time.perf_counter()
-        embedding = self.embedder.embed(stext)
-        stages["embed_ms"] = (time.perf_counter() - t_stage) * 1000.0
+        embedding: Optional[Any] = None
+
+        def _embed():
+            nonlocal embedding
+            if embedding is None:
+                t_emb = time.perf_counter()
+                embedding = self.embedder.embed(stext)
+                stages["embed_ms"] = (time.perf_counter() - t_emb) * 1000.0
+            return embedding
 
         # 1b) deterministic agent trust tier (promotion / quarantine).
         if getattr(self.config, "agent_tiering", True):
@@ -315,7 +344,8 @@ class Gateway:
         shadow = not self.policy_engine.enforce
         force_small = False
         if self.policy_engine.enforce and not punished:
-            if pd.cache_eligible:
+            # An explicit per-request cache_mode override is authoritative.
+            if pd.cache_eligible and cache_mode is None:
                 mode = "semantic"          # upgrade to the opt-in semantic cache
             if pd.downroute:
                 force_small = True         # force the cheap model
@@ -355,8 +385,9 @@ class Gateway:
                 schema_version=SCHEMA_VERSION,
                 t=time.time(), source_task_id=trace_id,
             )
-            ger_lesson_ids = [l.lesson_id for l in lessons]
-            ger_lesson_texts = self.experience.compile_lessons(lessons)
+            ger_pairs = self.experience.compile_lesson_pairs(lessons)
+            ger_lesson_ids = [lid for lid, _txt in ger_pairs]
+            ger_lesson_texts = [txt for _lid, txt in ger_pairs]
             stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
             ger_precomputed = True
             if ger_lesson_texts:
@@ -380,6 +411,9 @@ class Gateway:
                 route = hit_resp.origin_route or ROUTE_LARGE
                 self._metrics["exact_hits"] += 1
                 self._metrics["cost_saved"] += hit_resp.cost  # money avoided
+                # Reuse the stored embedding (if any) solely for span recording.
+                if embedding is None:
+                    embedding = self.exact_cache.embedding_for(lookup_ekey)
             # 4) semantic cache (opt-in) — only if no exact hit and mode==semantic.
             elif mode == "semantic":
                 if self._elapsed_ms(t0) > budget_ms:
@@ -388,7 +422,7 @@ class Gateway:
                     budget_exceeded = True
                 else:
                     hit, cresp, sim, _matched, vpass = self.semantic_cache.lookup(
-                        stext, embedding, scope=lookup_scope, tools=tools, timings=stages
+                        stext, _embed(), scope=lookup_scope, tools=tools, timings=stages
                     )
                     similarity = sim
                     if hit:
@@ -406,6 +440,12 @@ class Gateway:
         # 5) miss: ATP conformal routing + optional GER, then provider call.
         atp_prediction = None
         if served is None:
+            # Exact/semantic misses need the embedding for cache population and
+            # recording; an ATP router consumes it before the provider call too.
+            atp_router = (not punished
+                          and callable(getattr(self.router, "decide", None)))
+            if embedding is None and (mode != "off" or atp_router):
+                _embed()
             if self._elapsed_ms(t0) > budget_ms:
                 budget_exceeded = True
             # ATP uses ONLY the causal prefix already stored for this trace
@@ -424,7 +464,11 @@ class Gateway:
                     predictor is not None and getattr(predictor, "calibrated", False)
                 )
                 t_atp = time.perf_counter()
-                route, atp_prediction = router_decide(prefix_spans, stext, tools)
+                try:
+                    route, atp_prediction = router_decide(
+                        prefix_spans, stext, tools, request_embedding=embedding)
+                except TypeError:
+                    route, atp_prediction = router_decide(prefix_spans, stext, tools)
                 elapsed_atp = (time.perf_counter() - t_atp) * 1000.0
                 if calibrated and getattr(atp_prediction, "calibrated", False):
                     stages["atp_ms"] = elapsed_atp
@@ -466,8 +510,9 @@ class Gateway:
                     schema_version=SCHEMA_VERSION,
                     t=time.time(), source_task_id=trace_id,
                 )
-                ger_lesson_ids = [l.lesson_id for l in lessons]
-                ger_lesson_texts = self.experience.compile_lessons(lessons)
+                ger_pairs = self.experience.compile_lesson_pairs(lessons)
+                ger_lesson_ids = [lid for lid, _txt in ger_pairs]
+                ger_lesson_texts = [txt for _lid, txt in ger_pairs]
                 stages["ger_ms"] = (time.perf_counter() - t_ger) * 1000.0
 
             # Enforced enrichment (explicit opt-in): cache key includes lesson
@@ -509,14 +554,22 @@ class Gateway:
             if mode in ("exact", "semantic"):
                 # Best-effort: a cache-store failure must never fail the
                 # request (the provider already answered and was billed).
+                emb_list = (embedding.tolist() if hasattr(embedding, "tolist")
+                            else list(embedding) if embedding is not None else None)
                 try:
-                    self.exact_cache.put(call_ekey, resp)
+                    self.exact_cache.put(call_ekey, resp, embedding=emb_list)
                 except Exception:
                     logger.warning("exact cache put failed; serving uncached", exc_info=True)
                 try:
-                    self.semantic_cache.put(stext, embedding, resp, scope=call_scope, tools=tools)
+                    self.semantic_cache.put(stext, embedding, resp,
+                                            scope=call_scope, tools=tools)
                 except Exception:
                     logger.warning("semantic cache put failed; serving uncached", exc_info=True)
+            elif embedding is None:
+                # Cache-off requests only need the embedding for stored spans
+                # (Plane-A replay); compute it after the provider boundary so it
+                # is not billed as control-plane latency.
+                _embed()
             self._metrics["misses"] += 1
             self._metrics["small_routes" if route == ROUTE_SMALL else "large_routes"] += 1
 
@@ -786,8 +839,10 @@ class Gateway:
     def metrics(self) -> dict:
         """Snapshot of counters plus derived rates (DESIGN.md §11.8).
 
-        Emits a WARNING if the fail-open rate is unhealthily high at report time,
-        so operators notice AEGIS silently degrading instead of adding value.
+        Latency percentiles are computed over a bounded ring buffer of the most
+        recent ``MAX_COGNITIVE_SAMPLES`` requests. Emits a WARNING if the
+        fail-open rate is unhealthily high at report time, so operators notice
+        AEGIS silently degrading instead of adding value.
         """
         m = dict(self._metrics)
         requests = max(m["requests"], 1)
@@ -859,6 +914,23 @@ def _content_chars(messages: list) -> int:
     return total
 
 
+def _request_chars(body: dict, messages: list) -> int:
+    """Serialized request size proxy covering EVERY field, not just messages.
+
+    Guards against bypassing the message-content cap with huge ``tools`` /
+    ``response_format`` / model payloads.
+    """
+    total = _content_chars(messages)
+    for key, value in body.items():
+        if key == "messages":
+            continue
+        try:
+            total += len(json.dumps(value, default=str, separators=(",", ":")))
+        except Exception:
+            total += len(str(value))
+    return total
+
+
 def build_app(gateway: "Gateway"):
     """Optional thin FastAPI wrapper (lazy import). Never required by core tests.
 
@@ -897,8 +969,10 @@ def build_app(gateway: "Gateway"):
         if err is not None:
             logger.info("POST /v1/chat/completions rejected (400): %s", err)
             return _err(400, err)
-        # DoS guard: reject oversized bodies before doing any work.
-        if _content_chars(messages) > max_chars:
+        # DoS guard: reject oversized requests before doing any work. Count
+        # all serialized fields, not only messages, so huge tool schemas cannot
+        # bypass the cap.
+        if _request_chars(body, messages) > max_chars:
             logger.info("POST /v1/chat/completions rejected (413): body too large")
             return _err(413, f"request too large (max {max_chars} content chars)")
 

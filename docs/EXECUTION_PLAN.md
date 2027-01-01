@@ -22,7 +22,7 @@ measurable gate; a step is only checked off when its gate passes on the repo.
       numeric order), negation, tool-schema fingerprint. Zero new deps.
 - [x] **2b** `DistilledJudge`: temperature scaling fit on group-disjoint `cal`;
       split conformal abstention; report ECE on group-disjoint `test`.
-      `_judge_eval` now uses a deterministic 40/20/40 group-disjoint split.
+      `judge_eval` now uses a deterministic 40/20/40 group-disjoint split.
 - [x] **2c** Stage-2 NLI verifier not needed: Stage-1 false-hit is 0.0 (< 0.05)
       at p95 0.010 ms (far below the 5 ms budget), so keep the stack local/numpy.
 - Gate: ✅ adversarial false-hit `0.0` (< 0.05); judge ECE `0.0012` post-scaling
@@ -38,7 +38,7 @@ measurable gate; a step is only checked off when its gate passes on the repo.
       `[pricing]` config, `cognitive_budget_ms`.
 - [x] Per-stage `cognitive_latency_ms` measured in `Decision` (persisted via
       additive SQLite migration); hardcoded `HIT_OVERHEAD_MS` removed —
-      `eval_plane_a` replays each span's measured overhead (median/timed-embed
+      `eval` replays each span's measured overhead (median/timed-embed
       fallbacks only for legacy spans with no recorded decision).
 - [x] `GET /health` (bounded 1s `/models` probe per backend, no generation),
       `GET /v1/models` (`aegis-auto`, small, large; deduped when equal).
@@ -60,7 +60,7 @@ measurable gate; a step is only checked off when its gate passes on the repo.
       lesson-isolated in enforce mode (lookup+store on the enriched key) while
       the recorded span fingerprint stays on pre-enrichment messages; shadow
       mode keeps pre-enrichment keys.
-- [x] Deterministic agent promotion/quarantine (`aegis/reputation.py`):
+- [x] Deterministic agent promotion/quarantine (`aegis/policy.py`):
       Wilson-LCB trust tiers from completed traces. Poor agents (clean-success
       rate < 0.5 over ≥5 traces, or any security flag) are quarantined to
       probation — large-model only, semantic cache downgraded to exact, no

@@ -1,5 +1,8 @@
 # AEGIS Adversarial Audit & Evolution Plan
 
+> **Historical planning document.** Module paths referenced below predate the 2026-12-31 consolidation (now 19 files in `aegis/`); see [ARCHITECTURE.md](ARCHITECTURE.md) for the current layout.
+
+
 **Target Research Title:** *Artificial Cognitive Architecture: Local-First Agent Trajectory Prediction, Graph Experience Retrieval, and Scoring Methodologies*  
 **Mode:** Plan & Adversarial Analysis Only (**zero code modified**).  
 **Superseded / Reconciled Spec:** See [2026-12-28-aegis-design.md](superpowers/specs/2026-12-28-aegis-design.md) for the full 4-member Multi-Agent Council specification.  

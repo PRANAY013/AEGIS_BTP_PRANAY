@@ -164,6 +164,17 @@ def test_body_under_cap_is_served(tmp_path):
     assert r.status_code == 200
 
 
+def test_body_cap_counts_tools_and_other_fields(tmp_path):
+    c, gw = _client(tmp_path, max_request_chars=300)
+    body = _valid_body("hi")
+    body["tools"] = [{"type": "function", "function": {
+        "name": "lookup", "description": "y" * 1000, "parameters": {}}}]
+    r = c.post("/v1/chat/completions", json=body)
+    assert r.status_code == 413
+    assert "error" in r.json()
+    assert gw.metrics()["requests"] == 0
+
+
 # ---------------------------------------------------------------- fail-open only for internal faults
 class _RaisingProvider:
     def complete(self, request):

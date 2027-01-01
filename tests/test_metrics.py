@@ -6,9 +6,9 @@ import os
 import pytest
 
 from aegis.config import AegisConfig
-from aegis.eval_plane_a import replay_decision_layer
-from aegis.eval_plane_b import false_hit_eval, quality_eval
-from aegis.metrics import _wilson_ci, compute_kpis
+from aegis.eval import replay_decision_layer
+from aegis.eval import false_hit_eval, quality_eval
+from aegis.metrics import compute_kpis, wilson_interval
 from aegis.schema import KIND_LLM, OUTCOME_FAIL, Span, Trace
 from aegis.store import TraceStore
 
@@ -116,7 +116,7 @@ def test_false_hit_wilson_uses_raw_integer_counts(tmp_path):
     fh = report["headline"]["false_hit_rate"]
     assert fh["hits"] == 2
     assert fh["false_hits"] == 1
-    lo, hi = _wilson_ci(1, 2)
+    lo, hi = wilson_interval(1, 2)
     assert fh["lo"] == pytest.approx(lo, abs=1e-4)
     assert fh["hi"] == pytest.approx(hi, abs=1e-4)
 

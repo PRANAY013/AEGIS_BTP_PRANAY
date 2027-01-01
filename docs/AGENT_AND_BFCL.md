@@ -8,7 +8,7 @@ This note records the design choices for the small in-repo tool-calling agent an
 Prove the AEGIS gateway works with real tool-calling loops (not only single-turn mock prompts): tool schemas in, `tool_calls` out, tool results appended, final answer produced, with trace spans recorded.
 
 ### Choice
-Build a small `ToolLoopAgent` in `aegis/tool_agent.py` with a local tool registry in `aegis/tools.py`.
+Build a small `ToolLoopAgent` in `aegis/tool_agent.py` with a local tool registry in the same module.
 
 Why this over an external agent framework (LangChain/LangGraph/smolagents):
 - **Fits the repo:** uses the existing `Gateway.chat(...)` contract and `TraceStore` directly; no new runtime dependency.

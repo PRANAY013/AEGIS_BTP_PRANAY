@@ -7,7 +7,7 @@ from conftest import FakeGateway, fp_for
 
 from aegis import miner
 from aegis.config import AegisConfig
-from aegis.mock_agent import MockAgent, run_workload
+from aegis.workload import MockAgent, run_workload
 from aegis.policy import load_policies, save_policies
 from aegis.schema import (
     ACTION_CACHE_ELIGIBLE,
@@ -144,3 +144,24 @@ def test_compare_methods_reports_both_arms(tmp_path):
     assert cmp["ablation"]["method"] in ("node2vec", "fallback_ngram")
     assert 0.0 <= cmp["overlap"]["cache_jaccard"] <= 1.0
     assert 0.0 <= cmp["overlap"]["prune_jaccard"] <= 1.0
+
+
+def test_load_policies_accepts_list_object_and_rejects_malformed(tmp_path):
+    import json
+    import pytest
+
+    pol = {"policy_id": "p1", "scope": "all", "condition": {},
+           "action": ACTION_CACHE_ELIGIBLE}
+    path = tmp_path / "policies.json"
+    path.write_text(json.dumps([pol]))
+    assert [p.policy_id for p in load_policies(str(path))] == ["p1"]
+    path.write_text(json.dumps({"policies": [pol]}))
+    assert [p.policy_id for p in load_policies(str(path))] == ["p1"]
+    path.write_text(json.dumps([]))
+    assert load_policies(str(path)) == []
+    path.write_text("{not-json")
+    with pytest.raises(ValueError):
+        load_policies(str(path))
+    path.write_text(json.dumps({"policies": "not-a-list"}))
+    with pytest.raises(ValueError):
+        load_policies(str(path))

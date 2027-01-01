@@ -11,10 +11,28 @@ they exist only to *score* the pipeline's discovery, never to feed it.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import random
+import time
 from dataclasses import dataclass
 
-from .providers import canonical_answer, prompt_difficulty
+from .providers import canonical_answer, content_to_text, prompt_difficulty
+from .schema import (
+    FLAG_LOOP,
+    FLAG_NO_TERMINATE,
+    FLAG_SCHEMA_VIOLATION,
+    KIND_LLM,
+    KIND_PLAN,
+    KIND_TOOL,
+    OUTCOME_FAIL,
+    OUTCOME_OK,
+    Edge,
+    Span,
+    Trace,
+    new_id,
+)
 
 # --- injected-failure kinds (recorded in labels["injected_failures"]) ---
 INJECT_REDUNDANT = "redundant_tool"      # duplicate consecutive tool call (prunable + loop)
@@ -304,3 +322,376 @@ def generate_tier_b(n: int, seed: int = 42, paraphrase_rate: float = 0.45,
         sc.labels["variant"] = (prompt != base)
         scenarios.append(sc)
     return scenarios
+
+
+# ---------------------------------------------------------------------------
+# M0 mock ReAct-style agent + workload runner
+# ---------------------------------------------------------------------------
+# per-step simulated latencies for local (non-LLM) work; cost is zero (no tokens)
+_TOOL_LATENCY_MS = 50.0
+_PLAN_LATENCY_MS = 5.0
+
+
+def _tool_output(tool: str, args: dict) -> str:
+    """Deterministic stub result so replays are byte-stable for the same args."""
+    key = json.dumps(args, sort_keys=True, separators=(",", ":"))
+    return f"{tool}:{hashlib.sha1(key.encode()).hexdigest()[:8]}"
+
+
+class MockAgent:
+    """Deterministic agent that turns a Scenario into a stored Trace."""
+
+    # Step budget. A run that blows past this without a terminal LLM step is a
+    # non-termination failure (DESIGN.md §7 M0 injected failure modes).
+    MAX_STEPS = 12
+
+    def __init__(self, gateway, store, agent_id: str = "mock"):
+        self.gateway = gateway
+        self.store = store
+        self.agent_id = agent_id
+
+    def run(self, scenario, session_id: str | None = None) -> str:
+        trace_id = new_id("tr_")
+        session_id = session_id or new_id("sess_")
+        started = time.time()
+        # Copy the held-out ground-truth labels into meta (never read by M3/M4).
+        trace = Trace(
+            trace_id=trace_id,
+            session_id=session_id,
+            agent_id=self.agent_id,
+            started_at=started,
+            task=scenario.task,
+            meta=dict(scenario.labels),
+        )
+        self.store.add_trace(trace)
+
+        prev_sid: str | None = None
+        prev_label: str | None = None      # node_label of the immediately prior span
+        last_kind: str | None = None
+        last_span: Span | None = None       # local (plan/tool) span object we may re-flag
+        executed = 0
+        truncated = False
+        clock = started
+        conversation: list[dict] = []
+
+        for step in scenario.steps:
+            if executed >= self.MAX_STEPS:
+                truncated = True
+                break
+            clock += 1e-3  # strictly increasing ts -> stable ordering in the store
+            stype = step.get("type")
+
+            if stype == "plan":
+                sid = new_id("sp_")
+                span = Span(
+                    span_id=sid, trace_id=trace_id, kind=KIND_PLAN,
+                    parent_id=prev_sid, tool_name=step.get("name"),
+                    input=step.get("name"), latency_ms=_PLAN_LATENCY_MS, ts=clock,
+                )
+                self.store.add_span(span)
+                last_span, last_kind = span, KIND_PLAN
+                label = span.node_label()
+
+            elif stype == "tool":
+                sid = new_id("sp_")
+                tool = step.get("tool")
+                args = step.get("args", {})
+                flags: list[str] = []
+                if not isinstance(args, dict):  # malformed args -> schema violation
+                    flags.append(FLAG_SCHEMA_VIOLATION)
+                    output = None
+                else:
+                    output = _tool_output(tool, args)
+                span = Span(
+                    span_id=sid, trace_id=trace_id, kind=KIND_TOOL,
+                    parent_id=prev_sid, tool_name=tool, input=args,
+                    output=output, flags=flags, latency_ms=_TOOL_LATENCY_MS, ts=clock,
+                )
+                label = span.node_label()
+                # Loop: the same tool node repeated back-to-back is wasted work.
+                if prev_label is not None and label == prev_label:
+                    span.flags.append(FLAG_LOOP)
+                self.store.add_span(span)
+                last_span, last_kind = span, KIND_TOOL
+
+            elif stype == "llm":
+                prompt = step.get("prompt", "")
+                supplied = step.get("messages")
+                if isinstance(supplied, list) and supplied:
+                    messages = [dict(m) for m in supplied if isinstance(m, dict)]
+                else:
+                    messages = list(conversation) + [{"role": "user", "content": prompt}]
+                result = self.gateway.chat(
+                    messages=messages,
+                    trace_id=trace_id, session_id=session_id,
+                    agent_id=self.agent_id, parent_id=prev_sid,
+                )
+                # Keep history for subsequent synthetic steps (real-trace steps
+                # carry their own explicit prefix, so this is ignored there).
+                assistant_msg: dict = {
+                    "role": "assistant",
+                    "content": getattr(result.response, "text", None),
+                }
+                tool_calls = getattr(result.response, "tool_calls", None)
+                if tool_calls:
+                    assistant_msg["tool_calls"] = list(tool_calls)
+                conversation = messages + [assistant_msg]
+                sid = result.span_id  # gateway already appended the llm span
+                label = f"llm:{getattr(result.response, 'model', None) or 'unknown'}"
+                last_span, last_kind = None, KIND_LLM
+
+            else:
+                continue  # unknown step type: skip without advancing the budget
+
+            if prev_sid is not None:
+                self.store.add_edge(Edge(trace_id, prev_sid, sid))
+            prev_sid, prev_label = sid, label
+            executed += 1
+
+        # Non-termination: budget exhausted with no terminal LLM step.
+        no_terminate = truncated and last_kind != KIND_LLM
+        if no_terminate and last_span is not None:
+            last_span.flags.append(FLAG_NO_TERMINATE)
+            self.store.update_span_flags(last_span.span_id, last_span.flags)
+
+        # Finalize: totals from the spans actually written; outcome from safety.
+        spans = self.store.spans_for(trace_id)
+        trace.total_cost = sum(s.cost for s in spans)
+        trace.total_latency_ms = sum(s.latency_ms for s in spans)
+        trace.ended_at = time.time()
+        trace.outcome = OUTCOME_FAIL if no_terminate else OUTCOME_OK
+        self.store.add_trace(trace)  # INSERT OR REPLACE -> finalize
+        return trace_id
+
+
+def run_workload(agent: MockAgent, scenarios) -> list[str]:
+    """Run a batch of scenarios through one agent; returns the trace ids."""
+    return [agent.run(s) for s in scenarios]
+
+
+# ---------------------------------------------------------------------------
+# External real-trace corpus loader + prompt helpers
+# ---------------------------------------------------------------------------
+logger = logging.getLogger("aegis.datasets")
+
+#: Tier tag for real (externally-sourced) traces — kept distinct from the
+#: synthetic "A"/"B"/"C" tiers so the eval never pools real with synthetic.
+TIER_REAL = "B-real"
+
+# roles/speaker labels that count as a user turn (-> an llm-step prompt)
+_USER_ROLES = {"user", "human"}
+_SHAREGPT_ROLE_MAP = {
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "system": "system",
+    "tool": "tool",
+    "function": "tool",
+    "observation": "tool",
+}
+
+
+def _normalized_message(role: str, content, extra: dict | None = None) -> dict:
+    msg: dict = {"role": role, "content": content}
+    if extra:
+        for k in ("tool_calls", "tool_call_id", "name"):
+            if k in extra and extra[k] is not None:
+                msg[k] = extra[k]
+    return msg
+
+
+def _turns_from_record(obj: dict) -> list[dict]:
+    """Extract ordered user-turn requests WITH full conversation history.
+
+    Supports two shapes:
+      * OpenAI chat:  ``{"messages": [{"role", "content"}, ...]}``
+      * ShareGPT:     ``{"conversations": [{"from", "value"}, ...]}``
+    Each returned turn is ``{"prompt": str, "messages": [...]}`` where
+    ``messages`` is the full prefix up to and including that user turn (system,
+    assistant, tool history preserved). Optional evaluation labels on the record
+    (``expected``/``expected_answers``) are propagated onto the corresponding
+    turn(s) so exact-match oracles can grade real-provider runs. Returns [] if
+    unusable.
+    """
+    raw: list[dict] = []
+    if isinstance(obj.get("messages"), list):
+        for m in obj["messages"]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role", "")).lower()
+            if not role:
+                continue
+            raw.append(_normalized_message(role, m.get("content"), m))
+    elif isinstance(obj.get("conversations"), list):
+        for m in obj["conversations"]:
+            if not isinstance(m, dict):
+                continue
+            src_role = str(m.get("from", "")).lower()
+            role = _SHAREGPT_ROLE_MAP.get(src_role, src_role)
+            if not role:
+                continue
+            raw.append(_normalized_message(role, m.get("value"), m))
+
+    turns: list[dict] = []
+    history: list[dict] = []
+    for m in raw:
+        history.append(m)
+        if m.get("role") in _USER_ROLES:
+            text = content_to_text(m.get("content")).strip()
+            if text:
+                turns.append({
+                    "prompt": text,
+                    "messages": [dict(h) for h in history],
+                })
+
+    if turns:
+        expected_answers = obj.get("expected_answers")
+        expected = obj.get("expected")
+        if isinstance(expected_answers, list) and len(expected_answers) == len(turns):
+            for turn, value in zip(turns, expected_answers):
+                if value is not None:
+                    turn["expected"] = str(value)
+        elif isinstance(expected, list) and len(expected) == len(turns):
+            for turn, value in zip(turns, expected):
+                if value is not None:
+                    turn["expected"] = str(value)
+        elif isinstance(expected, (str, int, float)) and not isinstance(expected, bool):
+            # Record-level expected answer belongs to the final user turn.
+            turns[-1]["expected"] = str(expected)
+    return turns
+
+
+def _real_scenario(index: int, turns: list[dict] | list[str]) -> Scenario:
+    """A minimal ``plan -> llm[, llm ...]`` Scenario for one real conversation.
+
+    One llm step per real user turn, carrying the full multi-turn ``messages``
+    history so system/assistant/tool context is preserved at gateway call time.
+    Labels carry NO injected signal — duplication is discovered downstream.
+    """
+    steps: list[dict] = [{"type": "plan", "name": f"real-{index}"}]
+    for turn in turns:
+        if isinstance(turn, str):
+            steps.append({"type": "llm", "prompt": turn})
+        else:
+            step = {"type": "llm", "prompt": turn["prompt"],
+                    "messages": turn["messages"]}
+            if turn.get("expected") is not None:
+                step["expected"] = turn["expected"]
+            steps.append(step)
+    labels = {
+        # Same shape the mock generator uses, but everything held-out is empty:
+        # nothing is planted, so mechanism scoring reports no injected failures
+        # and duplication is measured (not recovered against a known key).
+        "dup_group": None,
+        "hard": None,
+        "injected_failures": [],
+        "redundant": False,
+        "source": "real-trace",
+    }
+    return Scenario(task=f"real-{index}", steps=steps, tier=TIER_REAL, labels=labels)
+
+
+def llm_prompts(scenarios) -> list[str]:
+    """All llm-step prompts across a scenario list, in order (public helper)."""
+    out: list[str] = []
+    for sc in scenarios:
+        for step in sc.steps:
+            if step.get("type") == "llm" and step.get("prompt"):
+                out.append(step["prompt"])
+    return out
+
+
+def prompt_groups(scenarios) -> list[str]:
+    """Group key per llm prompt (intent/duplication group when available)."""
+    groups: list[str] = []
+    for sc in scenarios:
+        dg = sc.labels.get("dup_group") if isinstance(getattr(sc, "labels", None), dict) else None
+        for step in sc.steps:
+            if step.get("type") == "llm" and step.get("prompt"):
+                groups.append(f"group:{dg}" if dg is not None else f"prompt:{step['prompt']}")
+    return groups
+
+
+def llm_items(scenarios) -> list[dict]:
+    """Structured llm-step items (prompt + full multi-turn messages) in order."""
+    out: list[dict] = []
+    for sc in scenarios:
+        for step in sc.steps:
+            if step.get("type") != "llm" or not step.get("prompt"):
+                continue
+            messages = step.get("messages")
+            if not isinstance(messages, list) or not messages:
+                messages = [{"role": "user", "content": step["prompt"]}]
+            item = {
+                "prompt": step["prompt"],
+                "messages": [dict(m) for m in messages if isinstance(m, dict)],
+            }
+            if step.get("expected") is not None:
+                item["expected"] = step["expected"]
+            out.append(item)
+    return out
+
+
+def load_trace_corpus(path: str) -> list[Scenario]:
+    """Load a JSONL trace file into ``Tier B-real`` :class:`Scenario` objects.
+
+    Each line is one conversation, in either the OpenAI ``{"messages": [...]}``
+    shape or the ShareGPT ``{"conversations": [...]}`` shape. Every user turn
+    becomes an llm step with full multi-turn history on a minimal
+    ``plan -> llm`` Scenario.
+
+    Robust and deterministic: blank lines, non-JSON lines, records matching
+    neither shape, and records with no user turn are skipped and counted (the
+    skip count is logged), so a run over real, messy data never crashes.
+    """
+    scenarios: list[Scenario] = []
+    skipped = 0
+    index = 0
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, TypeError):
+                skipped += 1
+                continue
+            if not isinstance(obj, dict):
+                skipped += 1
+                continue
+            turns = _turns_from_record(obj)
+            if not turns:
+                skipped += 1
+                continue
+            scenarios.append(_real_scenario(index, turns))
+            index += 1
+    if skipped:
+        logger.warning("load_trace_corpus(%s): skipped %d malformed/empty record(s)",
+                       path, skipped)
+    return scenarios
+
+
+def corpus_stats(scenarios) -> dict:
+    """Measured, honest structure of a real corpus (for external-validity reporting).
+
+    Returns the number of conversations, the number of llm-step prompts, the
+    number of UNIQUE prompts, and the NATURAL (measured, not injected)
+    duplication rate = ``(n_prompts - n_unique) / n_prompts`` — the fraction of
+    prompts that are exact repeats of an earlier one. This is what a semantic
+    exact-cache can hit for free; reporting it keeps the headline honest.
+    """
+    prompts = llm_prompts(scenarios)
+    n = len(prompts)
+    n_unique = len(set(prompts))
+    dup_rate = (n - n_unique) / n if n else 0.0
+    return {
+        "n_conversations": len(scenarios),
+        "n_prompts": n,
+        "n_unique_prompts": n_unique,
+        "natural_duplication_rate": dup_rate,
+        "tier": TIER_REAL,
+        "note": ("Duplication is MEASURED from the real prompts, not injected "
+                 "(DESIGN.md §11.1); it is the emergent exact-cache opportunity."),
+    }

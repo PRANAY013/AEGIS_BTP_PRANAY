@@ -26,14 +26,14 @@ Instead of adding another LLM to supervise the agent, AEGIS sits in front of any
 
 ## Implementation Status: What Runs Today (`v1`) vs. What Is Specified (`v2`)
 
-| Layer | Current Implemented Baseline (`v1`) | Next Evolution ([2026-12-28-aegis-design.md](docs/superpowers/specs/2026-12-28-aegis-design.md)) |
+| Layer | Implemented | Remaining / caveats |
 |---|---|---|
-| **Runtime Gateway (`M2`)** | OpenAI-compatible FastAPI proxy, exact + minimal-pair semantic cache, heuristic/judge-gated cascade router, shadow-first policy engine, fail-open wrapper | Dual-endpoint `small_base_url` / `large_base_url` (local Metal/CUDA + hybrid API), full `tools`/`tool_calls` & decoding-param pass-through, `exact_key` model isolation, `/health` & `/v1/models` |
-| **Trajectory Graph & Prediction (`M1` / `M3`)** | Offline SQLite trace store + interpretable subpath/fingerprint mining + Node2Vec clustering ablation (`Jaccard = 0.6` vs. interpretable) | Online prefix **Trajectory Predictor (`ATP`)** over Weisfeiler-Lehman transition motifs, loop/error dynamics, and span embeddings (`<= 2 ms` CPU) |
-| **Experience Memory** | Exact/semantic response reuse only (`cache-eligible`) | **Contrastive Graph Experience Retrieval (`GER`)** with strict temporal/task-ID isolation, `previously_enriched == False` guard, and `<= 96`-token deterministic lessons |
-| **Scoring & Evaluation (`M4`)** | Plane A counterfactual cache replay + Plane B adversarial false-hit check + numpy `DistilledJudge` + paired bootstrap & Holm–Bonferroni | Two-stage Heuristic + quantized NLI cache verifier, temperature-scaled split conformal risk gating (`ECE < 0.05`), and pluggable execution `TaskOracle`s (BFCL / EvalPlus) |
+| **Runtime Gateway (`M2`)** | OpenAI-compatible FastAPI proxy, exact + verifier-gated semantic cache (per-scope bounded indexes, TTL + LRU eviction), heuristic/judge-gated/conformal-ATP cascade router, shadow-first policy engine, fail-open wrapper, dual-endpoint providers, full `tools`/`tool_calls` + decoding-param pass-through, `/health` + `/v1/models` | Optional Stage-2 NLI verifier (Stage-1 heuristic verifier is the shipped gate); MacBook/CUDA profiling not recorded |
+| **Trajectory Graph & Prediction (`M1` / `M3`)** | SQLite trace store (schema v2 + WAL) + interpretable subpath/fingerprint mining + Node2Vec clustering ablation (`Jaccard = 0.6` vs. interpretable); online prefix **Trajectory Predictor (`ATP`)** with WL motifs, dynamics, recency embeddings, temperature scaling + split-conformal sets, leakage audit, offline `atp-fit` | Real-model ATP evidence not yet collected (offline mock mechanism only) |
+| **Experience Memory** | **Contrastive Graph Experience Retrieval (`GER`)** with temporal/task isolation, `previously_enriched == False` guard, admission quotas, ≤96-token deterministic allowlist compiler, shadow default / opt-in enforce; deterministic Wilson-LCB trust tiers (probation quarantine, trusted promotion) | GER-enforce mode remains opt-in; real-model lesson value not yet measured |
+| **Scoring & Evaluation (`M4`)** | Plane A counterfactual replay + Plane B adversarial false-hit check + numpy `DistilledJudge` + grouped splits + paired bootstrap & Holm–Bonferroni + pluggable `TaskOracle`s | Real-benchmark ablations (≥250-case BFCL split, ≥10 seeds, B0–B5 arms) remain; all headline numbers so far are offline **mock mechanism** results |
 
-**Current step (2026-12-30):** **Gate-0 (M1), H1–H3, M2 (Step 3), and M3 core (Step 4) done** — cache-key/route isolation, bounded retry/backoff, calibrated verifier/judge, dual serving with `/health` + `/v1/models`, schema v2 (WAL), conformal ATP predictor (fail-closed when uncalibrated), partitioned GER experience store with a ≤96-token lesson compiler (shadow-only by default), and deterministic agent promotion/quarantine (`aegis/reputation.py`: poor/security-flagged agents are quarantined to the large model with cache/GER privileges revoked; consistently clean agents are promoted to trusted). The **live Groq** path, a small **tool-calling agent** (`ToolLoopAgent`), and the **BFCL v3** direct-vs-AEGIS smoke harness work (see [docs/AGENT_AND_BFCL.md](docs/AGENT_AND_BFCL.md) and [docs/STATUS_AUDIT.md](docs/STATUS_AUDIT.md)). **M4 is not done yet**: ≥10-seed real-benchmark ablations on a preregistered split remain (Steps 5–6 in [docs/EXECUTION_PLAN.md](docs/EXECUTION_PLAN.md)). All headline numbers so far are offline **mock mechanism** results, not real-model evidence.
+**Current step (2026-12-31):** **M2 and M3 core are implemented and hardened** — cache-key/route isolation, bounded retry/backoff, calibrated verifier/judge, dual serving with `/health` + `/v1/models`, schema v2 (WAL), conformal ATP predictor (fail-closed when uncalibrated), partitioned GER experience store with a ≤96-token lesson compiler (shadow by default), and deterministic agent promotion/quarantine (`aegis/policy.py`). The **live Groq** path, a small **tool-calling agent** (`ToolLoopAgent`), and the **BFCL v3** direct-vs-AEGIS smoke harness work (see [docs/AGENT_AND_BFCL.md](docs/AGENT_AND_BFCL.md) and [docs/STATUS_AUDIT.md](docs/STATUS_AUDIT.md)). The offline suite is **269 passed / 1 skipped**; the package is consolidated to **19 files** (18 modules + `__init__.py`). **M4 is not done yet**: ≥10-seed real-benchmark ablations on a preregistered split remain (Steps 5–6 in [docs/EXECUTION_PLAN.md](docs/EXECUTION_PLAN.md)).
 
 ---
 
@@ -141,16 +141,15 @@ Environment overrides (`AEGIS_PROVIDER`, `AEGIS_LOCAL_BASE_URL`, `AEGIS_BASE_URL
 
 ```text
 aegis/              core Python package (numpy-only core)
-  schema.py, store.py, config.py, normalize.py, embeddings.py, ann.py, providers.py
-  cache.py, router.py, policy.py, gateway.py          # M2 runtime gateway
-  workload.py, mock_agent.py                          # M0 deterministic agent + corpora
-  tools.py, tool_agent.py                             # simple local tools + tool-calling loop
-  miner.py                                            # M3 trace-graph miner + RQ1 ablation
-  eval_plane_a.py, eval_plane_b.py, judge.py, stats.py, gold.py, metrics.py  # M4 eval
-  datasets.py, real_bench.py, report.py, cli.py       # real-trace runner + CLI
+  schema.py, store.py, config.py, providers.py         # data model, SQLite store, config, LLM providers
+  cache.py, embeddings.py, policy.py, gateway.py       # M2 runtime: keys+caches, embedder+ANN, routing+tiers, gateway
+  workload.py, tool_agent.py                           # M0 deterministic workloads/agent + local tool agent
+  miner.py                                             # M3 trace-graph miner + RQ1 ablation
+  predictor.py, experience.py                          # M3 ATP (fit/dataset) + GER lesson store
+  eval.py, judge.py, metrics.py                        # M4 planes A/B + judge + stats/KPIs + HTML report
+  real_bench.py, cli.py                                # real-trace runner + end-to-end CLI
 benchmarks/bfcl/    BFCL v3 adapter + isolated venv requirements
-dashboard/          M5 self-contained HTML dashboard renderer
-tests/              unit, integration, HTTP, and honesty regression tests (24 test files)
+tests/              unit, integration, HTTP, and honesty regression tests (25 test files)
 scripts/            demo.sh, real_run.sh, live_check.py, tool_agent_live.py
 docs/               specs, status audit, evolution plan, architecture, API, evaluation, results
 data/               sample_traces.jsonl (30 real-shaped), live_eval.jsonl (10 labelled)

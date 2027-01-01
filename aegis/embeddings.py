@@ -99,19 +99,38 @@ class ANNIndex(Protocol):
 
 
 class BruteForceIndex:
-    """Exact cosine nearest-neighbour (vectors are stored L2-normalized)."""
+    """Exact cosine nearest-neighbour (vectors are stored L2-normalized).
+
+    Uses a geometrically grown buffer so ``add`` is amortized O(dim) instead of
+    copying the whole matrix on every insert (old ``vstack`` was O(N²)).
+    """
 
     def __init__(self, dim: int):
         self.dim = dim
         self._ids: list[str] = []
         self._mat: np.ndarray | None = None
+        self._size = 0
 
     def _normalize(self, v: np.ndarray) -> np.ndarray:
         return l2_normalize(np.asarray(v, dtype=np.float32).reshape(-1))
 
+    def _ensure_capacity(self, n: int) -> None:
+        if self._mat is not None and n <= self._mat.shape[0]:
+            return
+        cap = max(16, (self._mat.shape[0] if self._mat is not None else 0) * 2)
+        while cap < n:
+            cap *= 2
+        new_mat = np.empty((cap, self.dim), dtype=np.float32)
+        if self._mat is not None and self._size:
+            new_mat[:self._size] = self._mat[:self._size]
+        self._mat = new_mat
+
     def add(self, item_id: str, vector: np.ndarray) -> None:
-        v = self._normalize(vector)[None, :]
-        self._mat = v if self._mat is None else np.vstack([self._mat, v])
+        v = self._normalize(vector)
+        self._ensure_capacity(self._size + 1)
+        assert self._mat is not None
+        self._mat[self._size] = v
+        self._size += 1
         self._ids.append(item_id)
 
     def query(self, vector: np.ndarray, k: int = 1) -> list[tuple[str, float]]:
@@ -120,14 +139,14 @@ class BruteForceIndex:
         q = self._normalize(vector)
         if q.shape[0] != self._mat.shape[1]:  # dim mismatch -> no match, don't raise
             return []
-        sims = self._mat @ q  # cosine, since all rows + q are unit vectors
-        k = min(k, len(self._ids))
+        sims = self._mat[:self._size] @ q  # cosine, since all rows + q are unit vectors
+        k = min(k, self._size)
         idx = np.argpartition(-sims, k - 1)[:k]
         idx = idx[np.argsort(-sims[idx])]
         return [(self._ids[i], float(sims[i])) for i in idx]
 
     def __len__(self) -> int:
-        return len(self._ids)
+        return self._size
 
 
 class HNSWIndex:
